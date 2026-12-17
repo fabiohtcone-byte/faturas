@@ -1,5 +1,8 @@
 {
   "name": "SANESUL - Portal de Inteligência Energética",
   "description": "Plataforma moderna para extração e análise de faturas de energia elétrica para a COTAA.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

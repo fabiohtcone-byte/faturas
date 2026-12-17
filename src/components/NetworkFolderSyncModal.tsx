@@ -31,6 +31,7 @@ import {
   normalizeUcString,
   formatMonth,
   ProcessFileResult,
+  upsertBillsBatchToCloud,
 } from "../utils/networkSync";
 import { sanitizeBillForDb } from "../App";
 
@@ -87,6 +88,8 @@ export const NetworkFolderSyncModal: React.FC<NetworkFolderSyncModalProps> = ({
     totalValorR$: number;
     totalConsumoKwh: number;
     affectedUcs: string[];
+    cloudSuccess?: number | null;
+    cloudFailed?: number;
   } | null>(null);
 
   // Bridge Intranet URL option
@@ -237,26 +240,16 @@ export const NetworkFolderSyncModal: React.FC<NetworkFolderSyncModalProps> = ({
       }
 
       // 3. Salva no banco de dados na Nuvem (Supabase/Firebase) se configurado
+      let cloudResult: { success: number; failed: number; error: any } | null = null;
       if (isSupabaseConfigured) {
         setCurrentStep(`Sincronizando faturas atualizadas com o banco na nuvem...`);
         setProgressPercent(92);
         try {
           const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
           const userId = userData?.user?.id || null;
-          const dbData = allExtractedBills.map((b) => mapBillDataToDb(b, userId));
-
-          const chunkSize = 50;
-          for (let i = 0; i < dbData.length; i += chunkSize) {
-            const chunk = dbData.slice(i, i + chunkSize);
-            let { error } = await supabase.from("bills").upsert(chunk);
-            if (error) {
-              const fallbackChunk = chunk.map((d: any) => {
-                const { user_id, ...rest } = d;
-                return rest;
-              });
-              await supabase.from("bills").upsert(fallbackChunk).catch(console.warn);
-            }
-          }
+          const dbData = updatedBillsList.map((b) => mapBillDataToDb(b, userId));
+          cloudResult = await upsertBillsBatchToCloud(supabase, dbData, 50);
+          console.log(`[Cloud DB] Sincronização na nuvem concluída: ${cloudResult.success} faturas salvas, ${cloudResult.failed} falhas.`);
         } catch (dbErr) {
           console.warn("Aviso ao salvar faturas na nuvem:", dbErr);
         }
@@ -274,6 +267,8 @@ export const NetworkFolderSyncModal: React.FC<NetworkFolderSyncModalProps> = ({
         totalValorR$: totalValor,
         totalConsumoKwh: totalConsumo,
         affectedUcs: Array.from(affectedUcsSet),
+        cloudSuccess: cloudResult?.success ?? null,
+        cloudFailed: cloudResult?.failed ?? 0,
       };
 
       setSyncResult(resultObj);
@@ -537,7 +532,7 @@ export const NetworkFolderSyncModal: React.FC<NetworkFolderSyncModalProps> = ({
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                   <div className="bg-white p-3 rounded-xl border border-emerald-100 shadow-xs">
                     <span className="text-[10px] font-bold text-slate-500 uppercase block">
                       Faturas Atualizadas
@@ -554,6 +549,18 @@ export const NetworkFolderSyncModal: React.FC<NetworkFolderSyncModalProps> = ({
                     <span className="text-base font-display font-bold text-emerald-600">
                       {syncResult.newBillsCount}
                     </span>
+                  </div>
+
+                  <div className="bg-white p-3 rounded-xl border border-emerald-100 shadow-xs">
+                    <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                      Salvas na Nuvem
+                    </span>
+                    <span className="text-base font-display font-bold text-indigo-600">
+                      {syncResult.cloudSuccess !== null ? syncResult.cloudSuccess : "Local"}
+                    </span>
+                    {syncResult.cloudFailed > 0 && (
+                      <span className="text-[9px] text-amber-600 block mt-0.5">({syncResult.cloudFailed} pendentes)</span>
+                    )}
                   </div>
 
                   <div className="bg-white p-3 rounded-xl border border-emerald-100 shadow-xs">

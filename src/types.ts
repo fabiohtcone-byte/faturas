@@ -71,3 +71,11 @@ export interface AgrupadoraData {
   concessionaria: string;
   ucs: string[];
 }
+
+export interface UCLocinMapping {
+  uc: string;
+  gerencia: string;
+  locin: string;
+  cidade: string;
+  endereco?: string;
+}

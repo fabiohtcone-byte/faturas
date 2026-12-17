@@ -118,7 +118,8 @@ ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS modalidade_tarifaria TEXT;
 ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS subgrupo TEXT;
 ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS tipo TEXT;
 ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS status TEXT;
-ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS error TEXT;
+ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS consumo_kwh_intermediaria TEXT;
+ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS endereco TEXT;
 ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS user_id UUID;
 ALTER TABLE public.bills ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now());
 
@@ -128,9 +129,14 @@ CREATE TABLE IF NOT EXISTS public.uc_mappings (
     gerencia TEXT,
     locin TEXT,
     cidade TEXT,
+    endereco TEXT,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
     user_id UUID
 );
+ALTER TABLE public.uc_mappings ADD COLUMN IF NOT EXISTS endereco TEXT;
+ALTER TABLE public.uc_mappings ADD COLUMN IF NOT EXISTS cidade TEXT;
+ALTER TABLE public.uc_mappings ADD COLUMN IF NOT EXISTS locin TEXT;
+ALTER TABLE public.uc_mappings ADD COLUMN IF NOT EXISTS gerencia TEXT;
 
 -- 3. CRIA OU ATUALIZA A TABELA 'energy_invoices'
 CREATE TABLE IF NOT EXISTS public.energy_invoices (

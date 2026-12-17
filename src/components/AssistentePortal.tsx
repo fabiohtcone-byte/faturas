@@ -24,7 +24,6 @@ import {
   Database,
   MapPin,
 } from "lucide-react";
-import { GoogleGenAI } from "@google/genai";
 import { BillData } from "../types";
 
 export interface FaturaAssistente {
@@ -1082,35 +1081,25 @@ export const AssistentePortal: React.FC<AssistentePortalProps> = ({
     setInput("");
     setIsLoading(true);
 
-    const apiKey =
-      (typeof process !== "undefined"
-        ? process.env.GEMINI_API_KEY || process.env.API_KEY
-        : "") ||
-      import.meta.env.VITE_GEMINI_API_KEY ||
-      "";
-
     try {
-      if (apiKey) {
-        const ai = new GoogleGenAI({ apiKey });
-
-        // Identifica se a query faz referência a alguma UC específica por dígitos
-        const ucMatch = query.match(/\b\d{6,15}\b/);
-        let relevantRecords: FaturaAssistente[] = [];
-        if (ucMatch) {
-          relevantRecords = faturasCarregadas.filter((f) => f.uc === ucMatch[0] || f.uc.includes(ucMatch[0])).slice(0, 12);
+      // Identifica se a query faz referência a alguma UC específica por dígitos
+      const ucMatch = query.match(/\b\d{6,15}\b/);
+      let relevantRecords: FaturaAssistente[] = [];
+      if (ucMatch) {
+        relevantRecords = faturasCarregadas.filter((f) => f.uc === ucMatch[0] || f.uc.includes(ucMatch[0])).slice(0, 12);
+      } else {
+        // Busca por correspondência de endereço completo ou parcial
+        const addressMatches = searchUcsByAddress(query);
+        if (addressMatches.length > 0) {
+          const matchedUcsSet = new Set(addressMatches.map((m) => m.uc));
+          relevantRecords = faturasCarregadas.filter((f) => matchedUcsSet.has(f.uc)).slice(0, 15);
         } else {
-          // Busca por correspondência de endereço completo ou parcial
-          const addressMatches = searchUcsByAddress(query);
-          if (addressMatches.length > 0) {
-            const matchedUcsSet = new Set(addressMatches.map((m) => m.uc));
-            relevantRecords = faturasCarregadas.filter((f) => matchedUcsSet.has(f.uc)).slice(0, 15);
-          } else {
-            // Top UCs ou amostragem relevante
-            relevantRecords = faturasCarregadas.slice(0, 8);
-          }
+          // Top UCs ou amostragem relevante
+          relevantRecords = faturasCarregadas.slice(0, 8);
         }
+      }
 
-        const systemPrompt = `Você é o Assistente do Portal de Inteligência Energética da SANESUL (COTAA).
+      const systemPrompt = `Você é o Assistente do Portal de Inteligência Energética da SANESUL (COTAA).
 Sua missão é consultar, esclarecer e fornecer análises precisas sobre faturas de energia elétrica, multas, demanda, reativo, usinas fotovoltaicas e a Central de Ações, além de LOCALIZAR UNIDADES CONSUMIDORAS (UCs) PELO ENDEREÇO COMPLETO OU PARTE DELE.
 
 REGRAS RÍGIDAS DE ATUAÇÃO:
@@ -1139,47 +1128,42 @@ ${JSON.stringify(relevantRecords)}
 
 Responda em português brasileiro de forma técnica, limpa, direta, com valores formatados em moeda (R$) e grandezas (kWh, kW, kVArh).`;
 
-        // Timeout de 7 segundos para resposta ágil sem congelamento da UI
-        const apiPromise = ai.models.generateContent({
-          model: "gemini-2.5-flash",
-          contents: query,
-          config: {
+      // Timeout de 7 segundos para resposta ágil sem congelamento da UI
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 7000);
+
+      let responseData: { text?: string };
+      try {
+        const res = await fetch("/api/gemini/assistente", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query,
             systemInstruction: systemPrompt,
-          },
+          }),
+          signal: controller.signal,
         });
-
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Timeout na consulta à IA")), 7000)
-        );
-
-        const response = (await Promise.race([apiPromise, timeoutPromise])) as any;
-        const replyText = response?.text || generateLocalResponse(query).text;
-        const localMeta = generateLocalResponse(query);
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            sender: "assistant",
-            text: replyText,
-            timestamp: new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }),
-            quickAction: localMeta.quickAction,
-          },
-        ]);
-      } else {
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        const localRes = generateLocalResponse(query);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            sender: "assistant",
-            text: localRes.text,
-            timestamp: new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }),
-            quickAction: localRes.quickAction,
-          },
-        ]);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        responseData = await res.json();
+      } finally {
+        clearTimeout(timeoutId);
       }
+
+      const replyText = responseData?.text || generateLocalResponse(query).text;
+      const localMeta = generateLocalResponse(query);
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          sender: "assistant",
+          text: replyText,
+          timestamp: new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }),
+          quickAction: localMeta.quickAction,
+        },
+      ]);
     } catch (err) {
       console.warn("Gemini query error, using local engine:", err);
       const localRes = generateLocalResponse(query);

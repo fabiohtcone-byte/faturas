@@ -323,13 +323,36 @@ export const parseSheetRows = (
       const cleanUc = normalizeUcString(billData.uc);
       billData.uc = cleanUc;
 
-      // Normaliza Mês e Ano
+      // Normaliza Mês e Ano (extraindo o ano da referência se vier no formato MM/AAAA ou Mês/AA antes de formatar)
+      const rawMesRef = String(billData.mesReferencia || "").trim();
+      if (!billData.anoLeitura && rawMesRef) {
+        const match4DigitYear = rawMesRef.match(/\b(20\d{2})\b/);
+        if (match4DigitYear) {
+          billData.anoLeitura = match4DigitYear[1];
+        } else if (rawMesRef.includes("/")) {
+          const parts = rawMesRef.split("/");
+          const lastPart = parts[parts.length - 1].trim();
+          if (/^\d{2}$/.test(lastPart)) {
+            billData.anoLeitura = `20${lastPart}`;
+          }
+        }
+      }
+
       if (billData.mesReferencia) {
         billData.mesReferencia = formatMonth(billData.mesReferencia);
       }
       if (billData.anoLeitura) {
         const matchYear = String(billData.anoLeitura).match(/\d{4}/);
         if (matchYear) billData.anoLeitura = matchYear[0];
+      }
+
+      // Fallback pelo nome do arquivo (ex: Energisa_202510.xlsx) caso mês ou ano não estejam preenchidos na linha
+      if ((!billData.mesReferencia || !billData.anoLeitura) && sourceFileName) {
+        const ymMatch = sourceFileName.match(/(202\d)(0[1-9]|1[0-2])/);
+        if (ymMatch) {
+          if (!billData.anoLeitura) billData.anoLeitura = ymMatch[1];
+          if (!billData.mesReferencia) billData.mesReferencia = formatMonth(ymMatch[2]);
+        }
       }
 
       // Grupo B
@@ -442,6 +465,7 @@ export const readSpreadsheetFile = async (
   let allBills: BillData[] = [];
   let totalGreenAdjusted = 0;
 
+  const mergedById = new Map<string, BillData>();
   for (const sheetName of wb.SheetNames) {
     const ws = wb.Sheets[sheetName];
     if (!ws) continue;
@@ -455,10 +479,24 @@ export const readSpreadsheetFile = async (
         ucsLivre,
         ucsOper
       );
-      allBills.push(...bills);
+      for (const b of bills) {
+        const existing = mergedById.get(b.id);
+        if (!existing) {
+          mergedById.set(b.id, b);
+        } else {
+          const merged: any = { ...existing };
+          for (const [k, v] of Object.entries(b)) {
+            if (v !== undefined && v !== null && String(v).trim() !== "") {
+              merged[k] = v;
+            }
+          }
+          mergedById.set(b.id, merged as BillData);
+        }
+      }
       totalGreenAdjusted += greenAdjustedCount;
     }
   }
+  allBills = Array.from(mergedById.values());
 
   return {
     fileName,
@@ -561,3 +599,207 @@ export const getSavedDirectoryHandle = async (): Promise<any | null> => {
     return null;
   }
 };
+
+/**
+ * Colunas estritamente existentes na tabela 'bills' do PostgreSQL / Supabase
+ */
+export const ALLOWED_DB_COLUMNS = new Set([
+  'id', 'created_at', 'file_name', 'uc', 'demanda_ponta_kw', 'demanda_fora_ponta_kw',
+  'demanda_potencia_medida_ponta', 'demanda_potencia_medida_fora_ponta', 'ano_leitura',
+  'mes_referencia', 'data_vencimento', 'consumo_kwh_ponta', 'consumo_kwh_fora_ponta',
+  'consumo_grupo_b', 'valor_consumo_kwh_ponta', 'valor_consumo_kwh_fora_ponta',
+  'valor_total', 'cidade', 'gerencia', 'locin', 'mercado', 'demanda_todos_periodos_kw',
+  'demanda_potencia_nao_consumida_ponta', 'demanda_potencia_nao_consumida_f_ponta',
+  'demanda_potencia_ativa_ultrap_ponta', 'demanda_potencia_ativa_ultrap_f_ponta',
+  'energia_reativa_exced_ponta', 'energia_reativa_exced_f_ponta', 'energia_injetada_kwh',
+  'energia_compensada_kwh', 'valor_demanda_potencia_medida_ponta',
+  'valor_demanda_potencia_medida_fora_ponta', 'valor_demanda_potencia_nao_consumida_ponta',
+  'valor_demanda_potencia_nao_consumida_f_ponta', 'valor_demanda_potencia_ativa_ultrap_ponta',
+  'valor_demanda_potencia_ativa_ultrap_f_ponta', 'valor_energia_reativa_exced_ponta',
+  'valor_energia_reativa_exced_f_ponta', 'energia_atv_injetada_gdi_ouc',
+  'valor_energia_atv_injetada_gdi_ouc', 'energia_atv_injetada_gdi_muc',
+  'valor_energia_atv_injetada_gdi_muc', 'cip', 'outros_encargos', 'pis', 'cofins',
+  'icms', 'concessionaria', 'numero_nota_fiscal', 'modalidade_tarifaria',
+  'subgrupo', 'tipo', 'status', 'consumo_kwh_intermediaria', 'saldo_acumulado_gd', 'endereco'
+]);
+
+const CAMEL_TO_SNAKE_MAP: Record<string, string> = {
+  fileName: "file_name",
+  demandaPontaKW: "demanda_ponta_kw",
+  demandaForaPontaKW: "demanda_fora_ponta_kw",
+  demandaPotenciaMedidaPonta: "demanda_potencia_medida_ponta",
+  demandaPotenciaMedidaForaPonta: "demanda_potencia_medida_fora_ponta",
+  anoLeitura: "ano_leitura",
+  mesReferencia: "mes_referencia",
+  consumoKwhPonta: "consumo_kwh_ponta",
+  consumoKwhIntermediaria: "consumo_kwh_intermediaria",
+  consumoKwhForaPonta: "consumo_kwh_fora_ponta",
+  consumoGrupoB: "consumo_grupo_b",
+  consumoKwhGrupoB: "consumo_grupo_b",
+  consumoKwh: "consumo_grupo_b",
+  valorConsumoKwhPonta: "valor_consumo_kwh_ponta",
+  valorConsumoKwhForaPonta: "valor_consumo_kwh_fora_ponta",
+  valorTotal: "valor_total",
+  demandaTodosPeriodosKW: "demanda_todos_periodos_kw",
+  demandaTodosPeriodos: "demanda_todos_periodos_kw",
+  demandaPotenciaNaoConsumidaPonta: "demanda_potencia_nao_consumida_ponta",
+  demandaPotenciaNaoConsumidaFPonta: "demanda_potencia_nao_consumida_f_ponta",
+  demandaPotenciaAtivaUltrapPonta: "demanda_potencia_ativa_ultrap_ponta",
+  demandaPotenciaAtivaUltrapFPonta: "demanda_potencia_ativa_ultrap_f_ponta",
+  energiaReativaExcedPonta: "energia_reativa_exced_ponta",
+  energiaReativaExcedFPonta: "energia_reativa_exced_f_ponta",
+  energiaInjetadaKwh: "energia_injetada_kwh",
+  energiaCompensadaKwh: "energia_compensada_kwh",
+  saldoAcumuladoGD: "saldo_acumulado_gd",
+  valorDemandaPotenciaMedidaPonta: "valor_demanda_potencia_medida_ponta",
+  valorDemandaPotenciaMedidaForaPonta: "valor_demanda_potencia_medida_fora_ponta",
+  valorDemandaPotenciaNaoConsumidaPonta: "valor_demanda_potencia_nao_consumida_ponta",
+  valorDemandaPotenciaNaoConsumidaFPonta: "valor_demanda_potencia_nao_consumida_f_ponta",
+  valorDemandaPotenciaAtivaUltrapPonta: "valor_demanda_potencia_ativa_ultrap_ponta",
+  valorDemandaPotenciaAtivaUltrapFPonta: "valor_demanda_potencia_ativa_ultrap_f_ponta",
+  valorEnergiaReativaExcedPonta: "valor_energia_reativa_exced_ponta",
+  valorEnergiaReativaExcedFPonta: "valor_energia_reativa_exced_f_ponta",
+  energiaAtvInjetadaGDIOUC: "energia_atv_injetada_gdi_ouc",
+  valorEnergiaAtvInjetadaGDIOUC: "valor_energia_atv_injetada_gdi_ouc",
+  energiaAtvInjetadaGDIMUC: "energia_atv_injetada_gdi_muc",
+  valorEnergiaAtvInjetadaGDIMUC: "valor_energia_atv_injetada_gdi_muc",
+  outrosEncargos: "outros_encargos",
+  numeroNotaFiscal: "numero_nota_fiscal",
+  modalidadeTarifaria: "modalidade_tarifaria",
+  dataVencimento: "data_vencimento",
+  endereco: "endereco",
+};
+
+/**
+ * Sanitiza qualquer objeto de fatura garantindo compatibilidade de 100% com o PostgREST
+ * Mapeando todas as chaves (camelCase ou snake_case) para as colunas existentes no Supabase
+ * e evitando colunas inexistentes que causam o erro PGRST204 (ex: user_id, error, locins)
+ */
+export const cleanBillForCloudDb = (raw: Record<string, any>): Record<string, any> => {
+  const clean: Record<string, any> = {};
+
+  // 1. Processa chaves existentes diretas
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === 'locins' && !raw.locin) {
+      clean.locin = String(v ?? '');
+    } else if (k === 'consumo_kwh_grupo_b' && !raw.consumo_grupo_b) {
+      clean.consumo_grupo_b = String(v ?? '');
+    } else if (ALLOWED_DB_COLUMNS.has(k)) {
+      clean[k] = v !== undefined && v !== null ? String(v) : null;
+    }
+  }
+
+  // 2. Mapeia campos camelCase caso venham de objetos BillData diretos
+  for (const [camelKey, snakeCol] of Object.entries(CAMEL_TO_SNAKE_MAP)) {
+    if ((clean[snakeCol] === undefined || clean[snakeCol] === null || clean[snakeCol] === '') && raw[camelKey] !== undefined && raw[camelKey] !== null) {
+      clean[snakeCol] = String(raw[camelKey]);
+    }
+  }
+
+  // 3. Fallbacks inteligentes para campos essenciais e endereço
+  if (!clean.energia_injetada_kwh && clean.energia_atv_injetada_gdi_ouc) {
+    clean.energia_injetada_kwh = clean.energia_atv_injetada_gdi_ouc;
+  }
+  if (!clean.energia_compensada_kwh && clean.energia_atv_injetada_gdi_muc) {
+    clean.energia_compensada_kwh = clean.energia_atv_injetada_gdi_muc;
+  }
+  if (!clean.energia_atv_injetada_gdi_ouc && clean.energia_injetada_kwh) {
+    clean.energia_atv_injetada_gdi_ouc = clean.energia_injetada_kwh;
+  }
+  if (!clean.energia_atv_injetada_gdi_muc && clean.energia_compensada_kwh) {
+    clean.energia_atv_injetada_gdi_muc = clean.energia_compensada_kwh;
+  }
+  if (!clean.consumo_grupo_b && (raw.consumoKwhGrupoB || raw.consumoKwh)) {
+    clean.consumo_grupo_b = String(raw.consumoKwhGrupoB || raw.consumoKwh);
+  }
+
+  // Remove explicitamente colunas que causam erro PGRST204 no cache de schema
+  delete (clean as any).user_id;
+  delete (clean as any).error;
+  delete (clean as any).locins;
+  delete (clean as any).consumo_kwh_grupo_b;
+  delete (clean as any).valor_consumo_kwh_grupo_b;
+
+  // Normaliza o mês de referência para padrão "Janeiro", "Fevereiro", etc.
+  if (clean.mes_referencia) {
+    clean.mes_referencia = formatMonth(clean.mes_referencia);
+  }
+
+  // Modalidade VERDE: Demanda contratada na ponta é 0 kW
+  const modTarifa = String(clean.modalidade_tarifaria || '').toUpperCase();
+  if (modTarifa.includes("VERDE") || String(clean.uc || '') === "163738105109") {
+    clean.demanda_ponta_kw = "0";
+  }
+
+  // ID determinístico baseado em UC + Mês + Ano para garantir atualização transparente
+  if (clean.uc && clean.mes_referencia && clean.ano_leitura) {
+    const cleanUc = String(clean.uc).replace(/[\.\-\/\s]/g, "");
+    if (cleanUc) {
+      clean.id = `${cleanUc}_${clean.mes_referencia}_${clean.ano_leitura}`;
+    }
+  }
+
+  if (!clean.id) {
+    clean.id = crypto.randomUUID();
+  }
+  if (!clean.file_name) {
+    clean.file_name = "Fatura";
+  }
+  if (!clean.status) {
+    clean.status = "completed";
+  }
+  return clean;
+};
+
+/**
+ * Grava lotes de faturas na nuvem com fallback inteligente item a item se houver falha
+ */
+export const upsertBillsBatchToCloud = async (
+  supabaseClient: any,
+  billsList: any[],
+  chunkSize = 50
+): Promise<{ success: number; failed: number; error: any | null }> => {
+  if (!billsList || billsList.length === 0) {
+    return { success: 0, failed: 0, error: null };
+  }
+
+  // Limpa e sanitiza todos os registros
+  const cleanedBills = billsList.map((b) => cleanBillForCloudDb(b));
+
+  // Deduplica por ID dentro do lote para evitar o erro do PostgreSQL:
+  // "ON CONFLICT DO UPDATE command cannot affect row a second time"
+  const billsById = new Map<string, any>();
+  for (const b of cleanedBills) {
+    if (b.id) {
+      billsById.set(b.id, b);
+    }
+  }
+  const uniqueBills = Array.from(billsById.values());
+
+  let successCount = 0;
+  let failedCount = 0;
+  let lastError: any = null;
+
+  for (let i = 0; i < uniqueBills.length; i += chunkSize) {
+    const chunk = uniqueBills.slice(i, i + chunkSize);
+    const { error } = await supabaseClient.from("bills").upsert(chunk);
+    if (!error) {
+      successCount += chunk.length;
+    } else {
+      console.warn(`[Cloud DB] Erro no lote ${i}-${i + chunk.length}, tentando individualmente:`, error.message);
+      for (const singleBill of chunk) {
+        const { error: singleErr } = await supabaseClient.from("bills").upsert([singleBill]);
+        if (!singleErr) {
+          successCount++;
+        } else {
+          failedCount++;
+          lastError = singleErr;
+          console.error(`[Cloud DB] Falha ao gravar fatura individual ${singleBill.id}:`, singleErr.message);
+        }
+      }
+    }
+  }
+
+  return { success: successCount, failed: failedCount, error: lastError };
+};
+

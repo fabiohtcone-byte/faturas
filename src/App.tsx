@@ -30,17 +30,13 @@ import {
 } from "docx";
 import { saveAs } from "file-saver";
 import localforage from "localforage";
-import {
-  GoogleGenAI,
-  Type,
-  GenerateContentResponse,
-  ThinkingLevel,
-} from "@google/genai";
 import * as XLSX from "xlsx";
 import { cloudDb as supabase, isCloudConfigured as isSupabaseConfigured, isQuotaExhausted, resetQuotaCircuitBreaker } from "./lib/cloudDb";
 import { UC_MIGRATION_MAP } from "./uc_migration";
 import { REQUESTED_ADJUSTMENTS, ORIGINAL_CONTRATADAS } from "./requested_adjustments";
 import { AssistentePortal } from "./components/AssistentePortal";
+import { SimulacaoModalidadeTarifaria } from "./components/SimulacaoModalidadeTarifaria";
+import { AlarmesPerdaFinanceira } from "./components/AlarmesPerdaFinanceira";
 import {
   Upload,
   FileText,
@@ -48,6 +44,7 @@ import {
   Trash2,
   CheckCircle2,
   AlertCircle,
+  Bell,
   Loader2,
   Clock,
   Table as TableIcon,
@@ -108,7 +105,14 @@ import {
   HardDrive,
 } from "lucide-react";
 import { NetworkFolderSyncModal } from "./components/NetworkFolderSyncModal";
-import { NETWORK_SHARE_PATH, normalizeUcString as normalizeNetworkUc } from "./utils/networkSync";
+import { DotacaoTab } from "./components/DotacaoTab";
+import {
+  NETWORK_SHARE_PATH,
+  normalizeUcString as normalizeNetworkUc,
+  cleanBillForCloudDb,
+  upsertBillsBatchToCloud,
+  readSpreadsheetFile,
+} from "./utils/networkSync";
 import { motion, AnimatePresence } from "motion/react";
 import {
   BarChart,
@@ -1004,10 +1008,26 @@ const UCS_ADM = new Set([
 ]);
 
 const extractUcFromFileName = (fileName: string, extractedUc: string): string => {
+  const raw = extractedUc ? String(extractedUc).replace(/[\.\-]/g, "").trim() : "";
+  const normalizedExtracted = (raw && UC_MIGRATION_MAP[raw]) ? UC_MIGRATION_MAP[raw] : raw;
+
   if (!fileName) {
-    const raw = extractedUc || "";
-    return UC_MIGRATION_MAP[raw] || raw;
+    return normalizedExtracted;
   }
+
+  // Se o arquivo for uma planilha (.xlsx, .xls, .csv) ou registro de lote/linha importada,
+  // a UC real vem estritamente dos dados da fatura lidos na planilha, JAMAIS do nome do arquivo!
+  const lower = fileName.toLowerCase();
+  if (
+    lower.includes(".xls") ||
+    lower.includes(".csv") ||
+    lower.includes("linha_") ||
+    lower.includes("importado_") ||
+    lower.includes("[")
+  ) {
+    return normalizedExtracted;
+  }
+
   const cleanName = fileName.replace(/\.[^/.]+$/, "");
   
   const knownUcs = new Set<string>();
@@ -1070,11 +1090,16 @@ const extractUcFromFileName = (fileName: string, extractedUc: string): string =>
     }
   }
   
+  // Se o número for ano/mês (ex: 202509, 202607), NÃO é uma UC
+  if (/^202[0-9](0[1-9]|1[0-2])$/.test(fileNameNumbers)) {
+    return normalizedExtracted;
+  }
+  
   if (fileNameNumbers.length >= 5) {
     return UC_MIGRATION_MAP[fileNameNumbers] || fileNameNumbers;
   }
   
-  const res = extractedUc || fileNameNumbers;
+  const res = normalizedExtracted || fileNameNumbers;
   return UC_MIGRATION_MAP[res] || res;
 };
 
@@ -1195,235 +1220,6 @@ const EXCEL_COLUMNS = [
   { header: "ICMS (R$)", key: "icms", example: "2130,50" },
 ];
 
-const EXTRACTION_SCHEMA = {
-  type: Type.OBJECT,
-  properties: {
-    uc: {
-      type: Type.STRING,
-      description:
-        "Código da Unidade Consumidora (UC). Para ENERGISA, use o 'CÓDIGO DO CLIENTE' completo ou a 'MATRÍCULA'. Extraia apenas os números e caracteres identificadores (ex: 10/1069-4).",
-    },
-    demandaPontaKW: {
-      type: Type.STRING,
-      description:
-        "Demanda contratada na Ponta em kW. Geralmente encontrada na seção 'Grandezas Contratadas' ou 'Dados da Unidade Consumidora'.",
-    },
-    demandaForaPontaKW: {
-      type: Type.STRING,
-      description:
-        "Demanda contratada Fora Ponta em kW. Para UCs da ELEKTRO na modalidade VERDE (somente para elas), o valor da demanda contratada FORA PONTA é o valor de 'Demanda Todos os Períodos'. NÃO APLIQUE ESTA REGRA para ENERGISA.",
-    },
-    demandaPotenciaMedidaPonta: {
-      type: Type.STRING,
-      description:
-        "Demanda de Potência Medida no horário de Ponta (kW). Procure na tabela de 'Itens de Fatura'.",
-    },
-    demandaPotenciaMedidaForaPonta: {
-      type: Type.STRING,
-      description:
-        "Demanda de Potência Medida no horário Fora Ponta (kW). Para ELEKTRO modalidade Verde, caso não haja a discriminação Fora Ponta, utilize o valor de 'DEMANDA kW'. NÃO APLIQUE ESTA REGRA para ENERGISA.",
-    },
-    anoLeitura: {
-      type: Type.STRING,
-      description:
-        "Ano de referência da fatura (ex: 2025). Extraia apenas os 4 dígitos do ano.",
-    },
-    mesReferencia: {
-      type: Type.STRING,
-      description:
-        "Mês de referência da fatura (ex: Agosto). Extraia apenas o nome do mês, sem o ano.",
-    },
-    consumoGrupoB: {
-      type: Type.STRING,
-      description: "Quantidade de consumo em kWh para o Grupo B (se aplicável).",
-    },
-    demandaTodosPeriodosKW: {
-      type: Type.STRING,
-      description: "Demanda de Potência para todos os períodos (kW).",
-    },
-    consumoKwhPonta: {
-      type: Type.STRING,
-      description:
-        "Quantidade de consumo em kWh no horário de Ponta. Procure por 'Consumo Ponta' ou 'Consumo Ativo Ponta'.",
-    },
-    valorConsumoKwhPonta: {
-      type: Type.STRING,
-      description: "Valor total em R$ do consumo no horário de Ponta.",
-    },
-    consumoKwhIntermediaria: {
-      type: Type.STRING,
-      description: "Quantidade de consumo em kWh no horário Intermediário, se houver. Procure por 'Consumo Intermediária' ou 'Consumo Intermediário'.",
-    },
-    consumoKwhForaPonta: {
-      type: Type.STRING,
-      description:
-        "Quantidade de consumo em kWh no horário Fora Ponta. Procure por 'Consumo Fora Ponta' ou 'Consumo Ativo Fora Ponta'.",
-    },
-    valorConsumoKwhForaPonta: {
-      type: Type.STRING,
-      description: "Valor total em R$ do consumo no horário Fora Ponta.",
-    },
-    valorTotal: {
-      type: Type.STRING,
-      description:
-        "Valor total da fatura a pagar (R$). Geralmente em destaque.",
-    },
-    cidade: {
-      type: Type.STRING,
-      description: "Cidade onde se localiza a Unidade Consumidora.",
-    },
-    demandaPotenciaNaoConsumidaPonta: {
-      type: Type.STRING,
-      description: "Demanda de Potência Não Consumida - Ponta (kW).",
-    },
-    demandaPotenciaNaoConsumidaFPonta: {
-      type: Type.STRING,
-      description: "Demanda de Potência Não Consumida - Fora Ponta (kW).",
-    },
-    demandaPotenciaAtivaUltrapPonta: {
-      type: Type.STRING,
-      description: "Demanda de Potência Ativa - Ultrapassagem - Ponta (kW).",
-    },
-    demandaPotenciaAtivaUltrapFPonta: {
-      type: Type.STRING,
-      description:
-        "Demanda de Potência Ativa - Ultrapassagem - Fora Ponta (kW).",
-    },
-    energiaReativaExcedPonta: {
-      type: Type.STRING,
-      description: "Energia Reativa Excedente - Ponta (kVArh).",
-    },
-    energiaReativaExcedFPonta: {
-      type: Type.STRING,
-      description: "Energia Reativa Excedente - Fora Ponta (kVArh).",
-    },
-    valorDemandaPotenciaMedidaPonta: {
-      type: Type.STRING,
-      description: "Valor em R$ da Demanda de Potência Medida - Ponta.",
-    },
-    valorDemandaPotenciaMedidaForaPonta: {
-      type: Type.STRING,
-      description: "Valor em R$ da Demanda de Potência Medida - Fora Ponta.",
-    },
-    valorDemandaPotenciaNaoConsumidaPonta: {
-      type: Type.STRING,
-      description: "Valor em R$ da Demanda Potência Não Consumida - Ponta.",
-    },
-    valorDemandaPotenciaNaoConsumidaFPonta: {
-      type: Type.STRING,
-      description:
-        "Valor em R$ da Demanda Potência Não Consumida - Fora Ponta.",
-    },
-    valorDemandaPotenciaAtivaUltrapPonta: {
-      type: Type.STRING,
-      description:
-        "Valor em R$ da Demanda Potência Ativa - Ultrapassagem - Ponta.",
-    },
-    valorDemandaPotenciaAtivaUltrapFPonta: {
-      type: Type.STRING,
-      description:
-        "Valor em R$ da Demanda Potência Ativa - Ultrapassagem - Fora Ponta.",
-    },
-    valorEnergiaReativaExcedPonta: {
-      type: Type.STRING,
-      description: "Valor em R$ da Energia Reativa Excedente - Ponta.",
-    },
-    valorEnergiaReativaExcedFPonta: {
-      type: Type.STRING,
-      description: "Valor em R$ da Energia Reativa Excedente - Fora Ponta.",
-    },
-    energiaAtvInjetadaGDIOUC: {
-      type: Type.STRING,
-      description:
-        "Energia Ativa Injetada GDI oUC (kWh). CRÍTICO: Se houver mais de um valor ou lançamento para este item na fatura, SOME TODOS OS VALORES em um único total e informe no campo correspondente.",
-    },
-    valorEnergiaAtvInjetadaGDIOUC: {
-      type: Type.STRING,
-      description:
-        "Valor em R$ da Energia Ativa Injetada GDI oUC. CRÍTICO: Este valor é frequentemente negativo na fatura (ex: -3.822,92). Se houver mais de um valor para este item na fatura, SOME TODOS OS VALORES em um único total com sinal negativo e informe no campo correspondente.",
-    },
-    energiaAtvInjetadaGDIMUC: {
-      type: Type.STRING,
-      description:
-        "Energia Ativa Injetada GDI mUC (kWh). CRÍTICO / OBRIGATÓRIO: SOME TODOS OS VALORES de 'Energia Atv Injetada GDI mUC' (kWh) da fatura (incluindo compensação de meses anteriores, diferentes postos tarifários ou UCs geradoras) e informe o resultado final consolidado neste campo correspondente.",
-    },
-    valorEnergiaAtvInjetadaGDIMUC: {
-      type: Type.STRING,
-      description:
-        "Valor em R$ da Energia Ativa Injetada GDI mUC. CRÍTICO / OBRIGATÓRIO: SOME TODOS OS VALORES em R$ de 'Energia Atv Injetada GDI mUC' da fatura (mantendo o sinal negativo, ex: -124,39) e informe o resultado final consolidado neste campo correspondente.",
-    },
-    saldoAcumuladoGD: {
-      type: Type.STRING,
-      description:
-        "Saldo Acumulado de Geração Distribuída (GD) em kWh ou valor acumulado.",
-    },
-    cip: {
-      type: Type.STRING,
-      description:
-        "Valor em R$ da Contribuição de Iluminação Pública (CIP ou COSIP).",
-    },
-    outrosEncargos: {
-      type: Type.STRING,
-      description:
-        "Soma de outros encargos, multas, juros ou adicionais de bandeira tarifária.",
-    },
-    pis: { type: Type.STRING, description: "Valor em R$ do PIS." },
-    cofins: { type: Type.STRING, description: "Valor em R$ do COFINS." },
-    icms: { type: Type.STRING, description: "Valor em R$ do ICMS." },
-    concessionaria: {
-      type: Type.STRING,
-      description:
-        "Nome da empresa concessionária (ex: ENERGISA, ELEKTRO, CPFL).",
-    },
-    numeroNotaFiscal: {
-      type: Type.STRING,
-      description: "Número da Nota Fiscal ou Número da Fatura.",
-    },
-    dataVencimento: {
-      type: Type.STRING,
-      description: "Data de vencimento da fatura (ex: 15/08/2025).",
-    },
-    modalidadeTarifaria: {
-      type: Type.STRING,
-      description:
-        "Modalidade Tarifária (ex: AZUL, VERDE, BRANCA, CONVENCIONAL).",
-    },
-    subgrupo: {
-      type: Type.STRING,
-      description: "Subgrupo tarifário (ex: A4, B1, B3).",
-    },
-  },
-  required: ["uc", "anoLeitura", "mesReferencia"],
-};
-
-const AGRUPADORA_SCHEMA = {
-  type: Type.OBJECT,
-  properties: {
-    concessionaria: {
-      type: Type.STRING,
-      description: "Nome da concessionária (ex: ELEKTRO, ENERGISA)",
-    },
-    valorTotal: {
-      type: Type.STRING,
-      description: "Valor total da fatura (R$)",
-    },
-    mesReferencia: {
-      type: Type.STRING,
-      description: "Mês/Ano de referência (ex: Fevereiro/2026)",
-    },
-    vencimento: { type: Type.STRING, description: "Data de vencimento" },
-    numeroNotaFiscal: {
-      type: Type.STRING,
-      description: "Número da Nota Fiscal ou Fatura (ex: AGP-01...)",
-    },
-    pis: { type: Type.STRING, description: "Valor do PIS (R$)" },
-    cofins: { type: Type.STRING, description: "Valor do COFINS (R$)" },
-    icms: { type: Type.STRING, description: "Valor do ICMS (R$)" },
-    cip: { type: Type.STRING, description: "Valor da CIP (R$)" },
-  },
-  required: ["valorTotal", "mesReferencia"],
-};
-
 interface AgrupadoraData {
   concessionaria: string;
   valorTotal: number;
@@ -1519,154 +1315,6 @@ const deduplicateBills = (bills: BillData[]) => {
   }
 
   return uniqueBills.reverse();
-};
-
-const ensureApiKey = async () => {
-  if (
-    window.aistudio &&
-    typeof window.aistudio.hasSelectedApiKey === "function"
-  ) {
-    try {
-      const hasKey = await window.aistudio.hasSelectedApiKey();
-      if (!hasKey) {
-        await window.aistudio.openSelectKey();
-      }
-    } catch (e) {
-      console.warn("Erro ao verificar/abrir diálogo de chave de API:", e);
-    }
-  }
-};
-
-const generateContentWithRetry = async (
-  ai: GoogleGenAI,
-  params: any,
-  retries = 5,
-  delay = 5000,
-): Promise<GenerateContentResponse> => {
-  try {
-    // Add a timeout of 120 seconds to the API call
-    let timeoutId: NodeJS.Timeout;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = setTimeout(
-        () =>
-          reject(
-            new Error(
-              "TIMEOUT_API: A API demorou muito para responder (120s).",
-            ),
-          ),
-        120000,
-      );
-    });
-
-    try {
-      const response = (await Promise.race([
-        ai.models.generateContent(params),
-        timeoutPromise,
-      ])) as GenerateContentResponse;
-
-      clearTimeout(timeoutId!);
-      return response;
-    } catch (error) {
-      clearTimeout(timeoutId!);
-      throw error;
-    }
-  } catch (error: any) {
-    // Extract error details
-    let errorStr = "";
-    let errorCode = 0;
-    let errorStatus = "";
-
-    if (typeof error === "string") {
-      errorStr = error;
-    } else if (error && typeof error === "object") {
-      // Handle the specific format provided by the user
-      const nestedError = error.error || error;
-      errorCode = nestedError.code || error.status || 0;
-      errorStatus = nestedError.status || "";
-      errorStr = nestedError.message || error.message || JSON.stringify(error);
-    }
-
-    console.error("generateContentWithRetry Error:", {
-      params: JSON.stringify(params),
-      errorCode,
-      errorStatus,
-      errorStr,
-      retries,
-    });
-
-    const isTransientError =
-      errorCode === 429 ||
-      errorCode === 500 ||
-      errorCode === 502 ||
-      errorCode === 503 ||
-      errorCode === 504 ||
-      errorStatus === "RESOURCE_EXHAUSTED" ||
-      errorStatus === "INTERNAL" ||
-      errorStatus === "UNAVAILABLE" ||
-      errorStr.includes("429") ||
-      errorStr.includes("500") ||
-      errorStr.includes("502") ||
-      errorStr.includes("503") ||
-      errorStr.includes("504") ||
-      errorStr.includes("RESOURCE_EXHAUSTED") ||
-      errorStr.includes("INTERNAL") ||
-      errorStr.includes("UNAVAILABLE");
-
-    const isTimeout = errorStr.includes("TIMEOUT_API");
-    const isLockError = errorStr.includes("Lock broken by another request");
-    const isHardQuota =
-      errorStr.includes("spending cap") || errorStr.includes("monthly limit") || errorStr.includes("prepayment credits are depleted") || errorStr.includes("Failed to fetch");
-    const isRateLimit =
-      errorCode === 429 ||
-      errorStatus === "RESOURCE_EXHAUSTED" ||
-      errorStr.includes("429") ||
-      errorStr.includes("RESOURCE_EXHAUSTED");
-    const isExpired =
-      errorStr.includes("API key expired") ||
-      errorStr.includes("API_KEY_INVALID") ||
-      errorStr.includes("expired");
-    const isInvalid =
-      errorStr.includes("invalid API key") ||
-      errorStr.includes("invalid key") ||
-      (errorCode === 401 && errorStr.includes("invalid"));
-    const isNotFound =
-      errorStr.includes("Requested entity was not found") ||
-      errorStr.includes("API key not found");
-
-    if (isNotFound || isExpired || isInvalid) {
-      const msg = isNotFound
-        ? 'Chave de API não encontrada ou inválida. Por favor, use o botão "Trocar Conta" para selecionar uma chave válida.'
-        : 'A chave da API expirou ou é inválida. Por favor, use o botão "Trocar Conta" para selecionar uma nova chave.';
-      throw new Error(msg);
-    }
-
-    if (
-      retries > 0 &&
-      (isTransientError || isTimeout || isLockError || isRateLimit) &&
-      !isHardQuota
-    ) {
-      console.warn(
-        `${isTimeout ? "Timeout" : isLockError ? "Lock error" : isRateLimit ? "Rate limit" : "Transient error (" + errorCode + ")"} hit, retrying in ${delay}ms... (${retries} retries left)`,
-      );
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      return generateContentWithRetry(ai, params, retries - 1, delay * 2);
-    }
-
-    // If it's a quota error or we're out of retries, throw
-    if (isHardQuota || isRateLimit || isTransientError) {
-      if (isHardQuota || isRateLimit) {
-        const msg = isHardQuota
-          ? "O limite de gastos do seu projeto foi atingido. Verifique sua conta do Google Cloud (https://ai.google.dev/gemini-api/docs/billing)."
-          : "Cota da API excedida ou limite de taxa atingido. Verifique seu plano e detalhes de faturamento no Google AI Studio (https://ai.google.dev/gemini-api/docs/billing). " +
-            errorStr;
-        const quotaError = new Error(msg);
-        (quotaError as any).isQuotaError = true;
-        throw quotaError;
-      }
-    }
-
-    throw error;
-  }
 };
 
 const parseValue = (val: string | number) => {
@@ -1889,6 +1537,8 @@ const mapDbToBillData = (dbBill: any): BillData => {
     energiaAtvInjetadaGDIMUC: dbBill.energia_atv_injetada_gdi_muc || "",
     valorEnergiaAtvInjetadaGDIMUC:
       dbBill.valor_energia_atv_injetada_gdi_muc || "",
+    energiaInjetadaKwh: dbBill.energia_injetada_kwh || "",
+    energiaCompensadaKwh: dbBill.energia_compensada_kwh || "",
     saldoAcumuladoGD: dbBill.saldo_acumulado_gd || "",
     cip: dbBill.cip || "",
     outrosEncargos: dbBill.outros_encargos || "",
@@ -1931,37 +1581,61 @@ const ALLOWED_DB_COLUMNS = new Set([
   'valor_energia_atv_injetada_gdi_ouc', 'energia_atv_injetada_gdi_muc',
   'valor_energia_atv_injetada_gdi_muc', 'cip', 'outros_encargos', 'pis', 'cofins',
   'icms', 'concessionaria', 'numero_nota_fiscal', 'modalidade_tarifaria',
-  'subgrupo', 'tipo', 'status', 'consumo_kwh_intermediaria', 'saldo_acumulado_gd'
+  'subgrupo', 'tipo', 'status', 'consumo_kwh_intermediaria', 'saldo_acumulado_gd', 'endereco'
 ]);
 
 export const sanitizeBillForDb = (raw: Record<string, any>) => {
-  const clean: Record<string, any> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (k === 'locins' && !raw.locin) {
-      clean.locin = v;
-    } else if (k === 'consumo_kwh_grupo_b' && !raw.consumo_grupo_b) {
-      clean.consumo_grupo_b = v;
-    } else if (ALLOWED_DB_COLUMNS.has(k)) {
-      clean[k] = v;
+  return cleanBillForCloudDb(raw);
+};
+
+const lookupUcMetadata = (uc: string): { gerencia?: string; locin?: string; cidade?: string; endereco?: string } => {
+  if (!uc) return {};
+  try {
+    const raw = localStorage.getItem("sanesul_uc_mappings");
+    if (raw) {
+      const list = JSON.parse(raw);
+      if (Array.isArray(list)) {
+        const found = list.find((m) => m && (m.uc === uc || UC_MIGRATION_MAP[m.uc] === uc));
+        if (found) {
+          return {
+            gerencia: found.gerencia && found.gerencia !== "---" ? found.gerencia : undefined,
+            locin: found.locin && found.locin !== "---" ? found.locin : undefined,
+            cidade: found.cidade && found.cidade !== "---" ? found.cidade : undefined,
+            endereco: found.endereco && found.endereco !== "---" ? found.endereco : undefined,
+          };
+        }
+      }
     }
-  }
-  return clean;
+  } catch {}
+  return {};
 };
 
 const mapBillDataToDb = (bill: BillData, userId?: string) => {
   const rawUc = String(bill.uc || "").replace(/[\.\-]/g, "").trim();
   const normalizedUc = (rawUc && UC_MIGRATION_MAP[rawUc]) ? UC_MIGRATION_MAP[rawUc] : rawUc;
   const isVerde = (bill.modalidadeTarifaria || "").toUpperCase().includes("VERDE");
+  const normMes = formatMonth(bill.mesReferencia);
+  const meta = lookupUcMetadata(normalizedUc);
+  const gerencia = bill.gerencia || meta.gerencia || "";
+  const locin = bill.locin || meta.locin || "";
+  const cidade = bill.cidade || meta.cidade || "";
+  const endereco = bill.endereco || meta.endereco || "";
+
+  const deterministicId =
+    normalizedUc && normMes && bill.anoLeitura
+      ? `${normalizedUc}_${normMes}_${bill.anoLeitura}`
+      : bill.id || undefined;
+
   const rawData: Record<string, any> = {
-    id: bill.id || undefined,
-    file_name: bill.fileName || "",
+    id: deterministicId,
+    file_name: bill.fileName || "Fatura",
     uc: normalizedUc,
     demanda_ponta_kw: isVerde ? "0" : (bill.demandaPontaKW || ""),
     demanda_fora_ponta_kw: bill.demandaForaPontaKW || "",
     demanda_potencia_medida_ponta: bill.demandaPotenciaMedidaPonta || "",
     demanda_potencia_medida_fora_ponta: bill.demandaPotenciaMedidaForaPonta || "",
     ano_leitura: bill.anoLeitura || "",
-    mes_referencia: bill.mesReferencia || "",
+    mes_referencia: normMes || bill.mesReferencia || "",
     consumo_grupo_b: bill.consumoGrupoB || bill.consumoKwhGrupoB || "",
     demanda_todos_periodos_kw: bill.demandaTodosPeriodosKW || "",
     consumo_kwh_ponta: bill.consumoKwhPonta || "",
@@ -1970,7 +1644,8 @@ const mapBillDataToDb = (bill: BillData, userId?: string) => {
     valor_consumo_kwh_ponta: bill.valorConsumoKwhPonta || "",
     valor_consumo_kwh_fora_ponta: bill.valorConsumoKwhForaPonta || "",
     valor_total: bill.valorTotal || "",
-    cidade: bill.cidade || "",
+    cidade: cidade,
+    endereco: endereco,
     demanda_potencia_nao_consumida_ponta: bill.demandaPotenciaNaoConsumidaPonta || "",
     demanda_potencia_nao_consumida_f_ponta:
       bill.demandaPotenciaNaoConsumidaFPonta || "",
@@ -1978,6 +1653,8 @@ const mapBillDataToDb = (bill: BillData, userId?: string) => {
     demanda_potencia_ativa_ultrap_f_ponta: bill.demandaPotenciaAtivaUltrapFPonta || "",
     energia_reativa_exced_ponta: bill.energiaReativaExcedPonta || "",
     energia_reativa_exced_f_ponta: bill.energiaReativaExcedFPonta || "",
+    energia_injetada_kwh: bill.energiaInjetadaKwh || "",
+    energia_compensada_kwh: bill.energiaCompensadaKwh || "",
     valor_demanda_potencia_medida_ponta: bill.valorDemandaPotenciaMedidaPonta || "",
     valor_demanda_potencia_medida_fora_ponta:
       bill.valorDemandaPotenciaMedidaForaPonta || "",
@@ -2006,9 +1683,9 @@ const mapBillDataToDb = (bill: BillData, userId?: string) => {
     modalidade_tarifaria: bill.modalidadeTarifaria || "",
     subgrupo: bill.subgrupo || "",
     tipo: bill.tipo || "",
-    mercado: bill.mercado || "",
-    gerencia: bill.gerencia || "",
-    locin: bill.locin || "",
+    mercado: bill.mercado || (UCS_LIVRE_MERCADO_LIVRE.has(normalizedUc) ? "LIVRE" : "CATIVO"),
+    gerencia: gerencia,
+    locin: locin,
     data_vencimento: bill.dataVencimento || "",
     status: bill.status || "completed",
     error: bill.error || null,
@@ -2420,6 +2097,13 @@ if (typeof window !== "undefined") {
 }
 
 let cachedPppMonthlyOverrides: Record<string, string[]> | null = null;
+let cachedPppMonthlyOverrideSets: Record<string, Set<string>> | null = null;
+
+const invalidatePppMonthlyOverridesCache = () => {
+  cachedPppMonthlyOverrides = null;
+  cachedPppMonthlyOverrideSets = null;
+};
+
 const getPppMonthlyOverrides = () => {
   if (cachedPppMonthlyOverrides !== null) return cachedPppMonthlyOverrides;
   try {
@@ -2431,12 +2115,25 @@ const getPppMonthlyOverrides = () => {
   return cachedPppMonthlyOverrides || {};
 };
 
+const getPppMonthlyOverrideSets = () => {
+  if (cachedPppMonthlyOverrideSets !== null) return cachedPppMonthlyOverrideSets;
+  const raw = getPppMonthlyOverrides();
+  const sets: Record<string, Set<string>> = {};
+  for (const [k, arr] of Object.entries(raw)) {
+    if (Array.isArray(arr)) {
+      sets[k] = new Set(arr.map((u) => String(u).trim()));
+    }
+  }
+  cachedPppMonthlyOverrideSets = sets;
+  return sets;
+};
+
 const isUcPPP = (uc: string, monthYear?: string) => {
   const ucStr = String(uc).trim();
   if (monthYear && typeof window !== "undefined") {
-    const overrides = getPppMonthlyOverrides();
-    if (Array.isArray(overrides[monthYear])) {
-      return overrides[monthYear].includes(ucStr);
+    const sets = getPppMonthlyOverrideSets();
+    if (sets[monthYear]) {
+      return sets[monthYear].has(ucStr);
     }
   }
   return UCS_PPP.has(ucStr);
@@ -2452,14 +2149,10 @@ const VisaoGeralDashboard = ({
   data,
   setCurrentPage,
   handleLogout,
-  hasApiKey,
-  handleSelectKey,
 }: {
   data: any[];
   setCurrentPage: (page: string) => void;
   handleLogout: () => void;
-  hasApiKey: boolean;
-  handleSelectKey: () => void;
 }) => {
   const [selectedMonth, setSelectedMonth] = useState<string>("all");
   const [hoveredLivreType, setHoveredLivreType] = useState<
@@ -4030,27 +3723,6 @@ export default function App() {
     }
   };
 
-  const [hasApiKey, setHasApiKey] = useState<boolean>(false);
-
-  useEffect(() => {
-    const checkApiKey = async () => {
-      const aiStudio = (window as any).aistudio;
-      if (aiStudio?.hasSelectedApiKey) {
-        const selected = await aiStudio.hasSelectedApiKey();
-        setHasApiKey(selected);
-      }
-    };
-    checkApiKey();
-  }, []);
-
-  const handleSelectKey = async () => {
-    const aiStudio = (window as any).aistudio;
-    if (aiStudio?.openSelectKey) {
-      await aiStudio.openSelectKey();
-      setHasApiKey(true);
-    }
-  };
-
   const handleLogout = async () => {
     try {
       if (isSupabaseConfigured) {
@@ -4094,7 +3766,7 @@ export default function App() {
           const isElektro = upperConc.includes("ELEKTRO");
           const isEnergisa = upperConc.includes("ENERGISA");
 
-          if ((isElektro || isEnergisa) && b.status === "completed") {
+          if (!currentUc && (isElektro || isEnergisa) && b.status === "completed") {
             const solvedUc = extractUcFromFileName(b.fileName, currentUc);
             if (solvedUc && currentUc !== solvedUc) {
               let finalUc = solvedUc === "179291005130" ? "179291005130" : solvedUc;
@@ -4236,12 +3908,20 @@ export default function App() {
       if (localStorage.getItem(migrationFlag) === "true") return;
 
       console.log("Running comprehensive UC migration for LocalStorage, Firebase & SQLite...");
-      const savedBills = localStorage.getItem("sanesul_bills");
-      if (savedBills) {
-        try {
-          const parsed = JSON.parse(savedBills);
+      try {
+        const forageBills = await localforage.getItem<any[]>("sanesul_bills_data");
+        const savedBillsStr = localStorage.getItem("sanesul_bills");
+        const parsedLocal = savedBillsStr ? JSON.parse(savedBillsStr) : [];
+        const sourceBills =
+          Array.isArray(forageBills) && forageBills.length >= (Array.isArray(parsedLocal) ? parsedLocal.length : 0)
+            ? forageBills
+            : Array.isArray(parsedLocal)
+              ? parsedLocal
+              : [];
+
+        if (sourceBills.length > 0) {
           let changed = false;
-          const updatedBills = (Array.isArray(parsed) ? parsed : []).map((bill) => {
+          const updatedBills = sourceBills.map((bill: any) => {
             const rawUc = String(bill.uc || "").replace(/[\.\-]/g, "").trim();
             if (rawUc && UC_MIGRATION_MAP[rawUc]) {
               changed = true;
@@ -4256,9 +3936,9 @@ export default function App() {
             }
             setBills(updatedBills);
           }
-        } catch (e) {
-          console.error("Error migrating localStorage bills:", e);
         }
+      } catch (e) {
+        console.error("Error migrating local bills:", e);
       }
 
       const savedMappings = localStorage.getItem("sanesul_uc_mappings");
@@ -4364,41 +4044,38 @@ export default function App() {
         localStorage.setItem("sanesul_usinas_saldo_gd", JSON.stringify(updatedCustom));
       } catch (e) {}
 
-      // Atualiza o saldo nas faturas locais correspondentes
-      const updatedBills = bills.map((b) => {
-        const mYear = `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}`;
-        if (String(b.uc) === String(uc) && (month === "all" || mYear === month)) {
-          return { ...b, saldoAcumuladoGD: String(newValue) };
-        }
-        return b;
-      });
-      setBills(updatedBills);
-      try {
-        localStorage.setItem("sanesul_bills", JSON.stringify(updatedBills));
-        localforage.setItem("sanesul_bills_data", JSON.parse(JSON.stringify(updatedBills)));
-      } catch (e) {}
-
-      // Sincroniza faturas no Supabase se houver faturas existentes
-      const matchingBills = updatedBills.filter((b) => {
-        const mYear = `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}`;
-        return String(b.uc) === String(uc) && (month === "all" || mYear === month);
-      });
-
-      if (matchingBills.length > 0 && isSupabaseConfigured) {
-        for (const mb of matchingBills) {
-          try {
-            await supabase.from("bills").update({ saldo_acumulado_gd: String(newValue) }).eq("id", mb.id);
-          } catch (err) {
-            console.warn("Aviso ao sincronizar saldo_acumulado_gd na nuvem:", err);
+      // Atualiza o saldo nas faturas locais correspondentes (o useEffect([bills]) já persiste no IndexedDB de forma assíncrona)
+      const matchingIds: string[] = [];
+      setBills((prev) =>
+        prev.map((b) => {
+          const mYear = `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}`;
+          if (String(b.uc) === String(uc) && (month === "all" || mYear === month)) {
+            if (b.id) matchingIds.push(b.id);
+            return { ...b, saldoAcumuladoGD: String(newValue) };
           }
-        }
-      }
+          return b;
+        })
+      );
 
+      setEditingSaldoGDItem(null);
       showAlert(
         "Saldo Gravado com Sucesso",
         `O Saldo Acumulado GD de ${newValue.toLocaleString("pt-BR")} kWh foi gravado no app para a UC ${uc}${month !== "all" ? ` (${month})` : ""}!`
       );
-      setEditingSaldoGDItem(null);
+
+      // Sincroniza faturas no Supabase em segundo plano sem travar a interface
+      if (matchingIds.length > 0 && isSupabaseConfigured) {
+        Promise.all(
+          matchingIds.map((id) =>
+            Promise.resolve(
+              supabase
+                .from("bills")
+                .update({ saldo_acumulado_gd: String(newValue) })
+                .eq("id", id)
+            ).catch((err: any) => console.warn("Aviso ao sincronizar saldo_acumulado_gd na nuvem:", err))
+          )
+        ).catch(() => {});
+      }
     } catch (err: any) {
       showAlert("Erro", "Erro ao gravar o saldo acumulado: " + (err.message || err));
     } finally {
@@ -4482,7 +4159,8 @@ export default function App() {
                 uc: finalUc,
                 gerencia: m.gerencia || '',
                 locin: m.locin || '',
-                cidade: m.cidade || ''
+                cidade: m.cidade || '',
+                endereco: m.endereco || ''
               };
             });
             setUcMappings((prev) => {
@@ -4512,6 +4190,7 @@ export default function App() {
             const { data: billsData, error: billsErr } = await supabase
               .from('bills')
               .select('*')
+              .order('id', { ascending: true })
               .range(from, from + limit - 1);
 
             queryError = billsErr;
@@ -4554,11 +4233,13 @@ export default function App() {
             const rawUc = String(b.uc || '').trim();
             const finalUc = (rawUc && UC_MIGRATION_MAP[rawUc]) ? UC_MIGRATION_MAP[rawUc] : rawUc;
             if (finalUc && b.gerencia && b.locin) {
+              const existingMapping = dbMappings[finalUc];
               dbMappings[finalUc] = {
                 uc: finalUc,
                 gerencia: b.gerencia,
                 locin: b.locin,
-                cidade: b.cidade || "",
+                cidade: b.cidade || existingMapping?.cidade || "",
+                endereco: b.endereco || existingMapping?.endereco || "",
               };
             }
           });
@@ -4567,7 +4248,12 @@ export default function App() {
             setUcMappings((prev) => {
               const existingMap = new Map<string, UCLocinMapping>(prev.map((m) => [m.uc, m]));
               Object.values(dbMappings).forEach((m) => {
-                existingMap.set(m.uc, m);
+                const prevM = existingMap.get(m.uc);
+                existingMap.set(m.uc, {
+                  ...m,
+                  cidade: m.cidade || prevM?.cidade || "",
+                  endereco: m.endereco || prevM?.endereco || "",
+                });
               });
               const updated = Array.from(existingMap.values());
               try {
@@ -4580,7 +4266,7 @@ export default function App() {
             });
           }
 
-          // Apply fixes & deduplicate
+          // Apply fixes & deduplicate without overwriting valid UCs or deleting from cloud DB
           const updatedBills = mappedBills.map((b) => {
             let updatedBill = { ...b };
             let currentUc = updatedBill.uc;
@@ -4588,11 +4274,11 @@ export default function App() {
               currentUc = UC_MIGRATION_MAP[currentUc];
             }
 
-            // Fix Elektro/Energisa UC - filename is the authoritative UC
+            // Use filename extraction ONLY as a fallback when UC is missing
             const upperConc2 = (b.concessionaria || "").toUpperCase();
             const isElektroOrEnergisa =
               upperConc2.includes("ELEKTRO") || upperConc2.includes("ENERGISA");
-            if (isElektroOrEnergisa && b.status === "completed") {
+            if (!currentUc && isElektroOrEnergisa && b.status === "completed") {
               let solvedUc = extractUcFromFileName(b.fileName, currentUc);
               if (solvedUc && UC_MIGRATION_MAP[solvedUc]) {
                 solvedUc = UC_MIGRATION_MAP[solvedUc];
@@ -4613,32 +4299,24 @@ export default function App() {
           });
 
           const dedupedUpdatedBills = deduplicateBills(updatedBills);
-          const keptIds = new Set(dedupedUpdatedBills.map((b: any) => b.id));
-          const duplicateIds = updatedBills.filter(b => !keptIds.has(b.id)).map(b => b.id);
-
-          if (duplicateIds.length > 0 && isSupabaseConfigured) {
-            console.log(`[DB Cleanup] Encontradas ${duplicateIds.length} faturas duplicadas no banco. Removendo...`);
-            (async () => {
-              const chunkSize = 200;
-              for (let i = 0; i < duplicateIds.length; i += chunkSize) {
-                const chunk = duplicateIds.slice(i, i + chunkSize);
-                try {
-                  await supabase.from('bills').delete().in('id', chunk);
-                } catch(e) {
-                  console.error("Erro ao deletar duplicatas", e);
-                }
-              }
-              console.log(`[DB Cleanup] Remoção de ${duplicateIds.length} duplicatas concluída.`);
-            })();
-          }
 
           const prevBillsMap = new Map<string, BillData>();
+          let localCachedBills: BillData[] = [];
           try {
+            const forageSaved = await localforage.getItem<BillData[]>("sanesul_bills_data");
+            if (Array.isArray(forageSaved) && forageSaved.length > 0) {
+              localCachedBills = forageSaved;
+              forageSaved.forEach((b: any) => {
+                if (b && b.id) prevBillsMap.set(b.id, b);
+              });
+            }
             const localSaved = localStorage.getItem("sanesul_bills");
             if (localSaved) {
               const parsed = JSON.parse(localSaved);
               if (Array.isArray(parsed)) {
-                parsed.forEach((b: any) => { if (b && b.id) prevBillsMap.set(b.id, b); });
+                parsed.forEach((b: any) => {
+                  if (b && b.id && !prevBillsMap.has(b.id)) prevBillsMap.set(b.id, b);
+                });
               }
             }
           } catch (e) {}
@@ -4656,9 +4334,32 @@ export default function App() {
             return b;
           });
 
+          // Merge local cached bills with cloud bills so local data is NEVER lost if cloud has fewer records
+          const mergedWithLocal = deduplicateBills([...localCachedBills, ...preservedBills]);
+
+          // If local cache has completed bills missing from cloud, automatically restore them to Supabase
+          const cloudIdsSet = new Set(preservedBills.map((b) => b.id));
+          const missingFromCloud = mergedWithLocal.filter(
+            (b) => b.status === "completed" && b.id && !cloudIdsSet.has(b.id)
+          );
+          if (missingFromCloud.length > 0 && isSupabaseConfigured) {
+            console.log(`[Cloud Restore] Restaurando ${missingFromCloud.length} faturas locais ausentes na nuvem...`);
+            (async () => {
+              try {
+                const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+                const userId = userData?.user?.id || null;
+                const dbPayload = missingFromCloud.map((b) => mapBillDataToDb(b, userId));
+                await upsertBillsBatchToCloud(supabase, dbPayload, 50);
+                console.log(`[Cloud Restore] ${missingFromCloud.length} faturas restauradas na nuvem com sucesso.`);
+              } catch (restoreErr) {
+                console.warn("[Cloud Restore] Aviso ao restaurar faturas na nuvem:", restoreErr);
+              }
+            })();
+          }
+
           setBills((prev) => {
             const currentPrevMap = new Map(prev.map((b) => [b.id, b]));
-            const finalBills = preservedBills.map((b) => {
+            const finalBills = mergedWithLocal.map((b) => {
               const prevBill = currentPrevMap.get(b.id);
               if (
                 (!b.saldoAcumuladoGD || b.saldoAcumuladoGD === "" || b.saldoAcumuladoGD === "0") &&
@@ -4671,25 +4372,26 @@ export default function App() {
               return b;
             });
             const pending = prev.filter((b) => b.status !== "completed");
-            return deduplicateBills([...finalBills, ...pending]);
+            return deduplicateBills([...prev, ...finalBills, ...pending]);
           });
 
-          // Salva diretamente no localforage sem serialização síncrona redundante
+          // Salva diretamente no localforage sem sobrescrever com lista menor
           try {
-            await localforage.setItem("sanesul_bills_data", preservedBills);
-            if (preservedBills.length <= 250) {
-              try { localStorage.setItem("sanesul_bills", JSON.stringify(preservedBills)); } catch(e) {}
+            await localforage.setItem("sanesul_bills_data", mergedWithLocal);
+            if (mergedWithLocal.length <= 250) {
+              try { localStorage.setItem("sanesul_bills", JSON.stringify(mergedWithLocal)); } catch(e) {}
             }
           } catch (e) {}
 
-          lastSavedCloudSignatureRef.current = preservedBills
-            .map((b) => `${b.id}:${b.status}:${b.valorTotal || ""}`)
+          lastSavedCloudSignatureRef.current = mergedWithLocal
+            .slice(0, 150)
+            .map((b) => `${b.id}:${b.valorTotal || ""}:${b.status}`)
             .join("|");
 
           setSupabaseHealth({
             connected: true,
-            totalBills: updatedBills.length,
-            totalUcs: new Set(updatedBills.map(b => b.uc).filter(Boolean)).size,
+            totalBills: mergedWithLocal.length,
+            totalUcs: new Set(mergedWithLocal.map(b => b.uc).filter(Boolean)).size,
             lastSync: new Date(),
           });
         } else if (!queryError) {
@@ -4722,6 +4424,9 @@ export default function App() {
           const { file, ...rest } = b as any;
           return rest;
         });
+        // Nunca sobrescreve o cache local com array vazio durante a inicialização
+        if (billsToSave.length === 0) return;
+
         // Salva diretamente no localforage (IndexedDB assíncrono de alta performance) sem serialização síncrona redundante
         try {
           await localforage.setItem("sanesul_bills_data", billsToSave);
@@ -4753,6 +4458,29 @@ export default function App() {
             });
           }
         }
+
+        // Auto-sincronização em segundo plano para o banco de dados na nuvem
+        const completedBills = bills.filter((b) => b.status === "completed");
+        const currentSignature = completedBills
+          .map((b) => `${b.id}:${b.valorTotal || ""}:${b.status}`)
+          .slice(0, 150)
+          .join("|");
+
+        if (
+          isSupabaseConfigured &&
+          completedBills.length > 0 &&
+          lastSavedCloudSignatureRef.current !== "" &&
+          currentSignature !== lastSavedCloudSignatureRef.current
+        ) {
+          lastSavedCloudSignatureRef.current = currentSignature;
+          const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+          const userId = userData?.user?.id || null;
+          const dbData = completedBills.map((b) => mapBillDataToDb(b, userId));
+          upsertBillsBatchToCloud(supabase, dbData, 50).catch(console.warn);
+        } else if (lastSavedCloudSignatureRef.current === "" && completedBills.length > 0) {
+          // Inicializa a assinatura na primeira carga sem disparar upload de milhares de faturas
+          lastSavedCloudSignatureRef.current = currentSignature;
+        }
       } catch (e) {
         console.warn("LocalStorage limit reached, skipping save:", e);
       }
@@ -4773,14 +4501,17 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<
     | "faturas"
     | "multas"
+    | "alarmes"
     | "dashboard"
     | "analises"
     | "monitoramento"
     | "monitoramento_ajustes"
+    | "simulacao_modalidade"
     | "monitoramento_reativo"
     | "monitoramento_usinas"
     | "assistente_portal"
     | "relatorio"
+    | "dotacao"
   >("faturas");
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [multasMonth, setMultasMonth] = useState<string>("all");
@@ -4853,6 +4584,200 @@ export default function App() {
       console.error("Erro ao gerar PDF:", error);
       showAlert("Erro", "Erro ao gerar o PDF. Tente novamente.");
       setIsGeneratingPDF(false);
+    } finally {
+      setIsGeneratingPDF(false);
+    }
+  };
+
+  const handleDownloadStandardReportPDF = async () => {
+    setIsGeneratingPDF(true);
+    try {
+      const container = document.createElement("div");
+      container.style.position = "absolute";
+      container.style.left = "-9999px";
+      container.style.top = "0";
+      container.style.width = "210mm";
+      container.style.backgroundColor = "#ffffff";
+      container.style.padding = "20mm";
+      container.style.fontFamily = "Arial, sans-serif";
+      container.style.color = "#1e293b";
+
+      const totalVal = relatorioTotals.valorTotal;
+      const totalCons = relatorioTotals.consumoTotal;
+      const custoMed = totalCons > 0 ? totalVal / totalCons : 0;
+
+      const regionalMap: Record<string, { valor: number; consumo: number; count: number }> = {};
+      const monthlyPdfMap: Record<string, { label: string; sortKey: number; valor: number; consumo: number; injetado: number; valorInjetado: number; count: number }> = {};
+      bills.filter((b) => b.status === "completed").forEach((b) => {
+        const g = b.gerencia && b.gerencia !== "---" ? b.gerencia : getGerencia(String(b.uc || "")) || "GERAL";
+        if (!regionalMap[g]) regionalMap[g] = { valor: 0, consumo: 0, count: 0 };
+        const val = parseValue(b.valorTotal);
+        const cons = parseValue(b.consumoKwhPonta) + parseValue(b.consumoKwhForaPonta) + parseValue(b.consumoKwhIntermediaria) + parseValue(b.consumoKwhGrupoB || b.consumoGrupoB || b.consumoKwh);
+        const inj = parseValue(b.energiaAtvInjetadaGDIOUC) + parseValue(b.energiaAtvInjetadaGDIMUC);
+        const valInj = Math.abs(parseValue(b.valorEnergiaAtvInjetadaGDIOUC)) + Math.abs(parseValue(b.valorEnergiaAtvInjetadaGDIMUC));
+        regionalMap[g].valor += val;
+        regionalMap[g].consumo += cons;
+        regionalMap[g].count++;
+
+        const mName = formatMonth(b.mesReferencia);
+        const yr = parseInt(String(b.anoLeitura || "0"), 10) || 0;
+        const mNum = getMonthNumber(mName);
+        if (mName && yr > 0) {
+          const mKey = `${mName} / ${yr}`;
+          if (!monthlyPdfMap[mKey]) {
+            monthlyPdfMap[mKey] = {
+              label: mKey,
+              sortKey: yr * 100 + mNum,
+              valor: 0,
+              consumo: 0,
+              injetado: 0,
+              valorInjetado: 0,
+              count: 0,
+            };
+          }
+          monthlyPdfMap[mKey].valor += val;
+          monthlyPdfMap[mKey].consumo += cons;
+          monthlyPdfMap[mKey].injetado += inj;
+          monthlyPdfMap[mKey].valorInjetado += valInj;
+          monthlyPdfMap[mKey].count++;
+        }
+      });
+      const sortedMonthlyPdf = Object.values(monthlyPdfMap).sort((a, b) => a.sortKey - b.sortKey);
+
+      container.innerHTML = `
+        <div style="max-width: 170mm; margin: 0 auto;">
+          <div style="text-align: center; border-bottom: 2px solid #005A9C; padding-bottom: 15px; margin-bottom: 20px;">
+            <h1 style="font-size: 20px; font-weight: bold; color: #005A9C; margin: 0 0 5px 0;">SANESUL ENERGY — INTELIGÊNCIA ENERGÉTICA</h1>
+            <p style="font-size: 12px; font-weight: bold; color: #64748b; margin: 0;">RELATÓRIO PADRONIZADO DA GESTÃO DE FATURAS</p>
+            <p style="font-size: 10px; color: #94a3b8; margin: 5px 0 0 0;">Gerado em: ${new Date().toLocaleDateString("pt-BR")} | Análise Temporal: ${sortedMonthlyPdf.length} Meses</p>
+          </div>
+
+          <h2 style="font-size: 14px; font-weight: bold; color: #005A9C; border-left: 4px solid #005A9C; padding-left: 8px; margin: 15px 0 10px 0;">1. Indicadores Obrigatórios (KPIs)</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 11px; margin-bottom: 20px;">
+            <thead>
+              <tr style="background-color: #f1f5f9; text-align: left;">
+                <th style="padding: 8px; border: 1px solid #cbd5e1;">Indicador (KPI)</th>
+                <th style="padding: 8px; border: 1px solid #cbd5e1; text-align: right;">Valor Consolidado</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td style="padding: 6px; border: 1px solid #cbd5e1;">Valor Faturado Total (R$)</td>
+                <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold;">R$ ${totalVal.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              </tr>
+              <tr style="background-color: #f8fafc;">
+                <td style="padding: 6px; border: 1px solid #cbd5e1;">Consumo Total (kWh)</td>
+                <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold;">${totalCons.toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 0 })} kWh</td>
+              </tr>
+              <tr>
+                <td style="padding: 6px; border: 1px solid #cbd5e1;">Custo Médio de Energia (R$/kWh)</td>
+                <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold;">R$ ${custoMed.toLocaleString("pt-BR", { minimumFractionDigits: 4, maximumFractionDigits: 4 })} / kWh</td>
+              </tr>
+              <tr style="background-color: #f8fafc;">
+                <td style="padding: 6px; border: 1px solid #cbd5e1;">Multas por Ultrapassagem de Demanda (R$)</td>
+                <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold; color: #dc2626;">R$ ${multasTotals.ultrapassagem.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              </tr>
+              <tr>
+                <td style="padding: 6px; border: 1px solid #cbd5e1;">Custo de Demanda Não Utilizada (R$)</td>
+                <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold; color: #dc2626;">R$ ${multasTotals.subutilizacao.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              </tr>
+              <tr style="background-color: #f8fafc;">
+                <td style="padding: 6px; border: 1px solid #cbd5e1;">Multas por Baixo Fator Potência / Reativa (R$)</td>
+                <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold; color: #dc2626;">R$ ${multasTotals.reativa.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <h2 style="font-size: 14px; font-weight: bold; color: #005A9C; border-left: 4px solid #005A9C; padding-left: 8px; margin: 15px 0 10px 0;">2. Evolução Mensal Consolidada (Todos os Meses)</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 10px; margin-bottom: 20px;">
+            <thead>
+              <tr style="background-color: #f1f5f9; text-align: left;">
+                <th style="padding: 6px; border: 1px solid #cbd5e1;">Mês / Ano</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Faturas</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Consumo (kWh)</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Compensado GD (kWh)</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Economia GD (R$)</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Valor Faturado (R$)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${sortedMonthlyPdf.map((m) => `
+                <tr>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; font-weight: bold;">${m.label}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">${m.count}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">${Math.round(m.consumo).toLocaleString("pt-BR")}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">${Math.round(m.injetado).toLocaleString("pt-BR")}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right; color: #16a34a;">R$ ${m.valorInjetado.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right; font-weight: bold;">R$ ${m.valor.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+
+          <h2 style="font-size: 14px; font-weight: bold; color: #005A9C; border-left: 4px solid #005A9C; padding-left: 8px; margin: 15px 0 10px 0;">3. Segmentação por Regional (Gerência)</h2>
+          <table style="width: 100%; border-collapse: collapse; font-size: 10px; margin-bottom: 20px;">
+            <thead>
+              <tr style="background-color: #f1f5f9; text-align: left;">
+                <th style="padding: 6px; border: 1px solid #cbd5e1;">Regional</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Faturas</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Consumo (kWh)</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Valor Faturado (R$)</th>
+                <th style="padding: 6px; border: 1px solid #cbd5e1; text-align: right;">Custo Médio</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${Object.entries(regionalMap).map(([g, d]) => `
+                <tr>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; font-weight: bold;">${g}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">${d.count}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">${Math.round(d.consumo).toLocaleString("pt-BR")}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">R$ ${d.valor.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                  <td style="padding: 5px; border: 1px solid #cbd5e1; text-align: right;">R$ ${(d.consumo > 0 ? d.valor / d.consumo : 0).toFixed(4)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+
+          <div style="margin-top: 30px; font-size: 9px; color: #64748b; text-align: center; border-top: 1px solid #cbd5e1; padding-top: 10px;">
+            Sanesul Energy — Sistema de Inteligência e Gestão de Faturas de Energia Elétrica
+          </div>
+        </div>
+      `;
+
+      document.body.appendChild(container);
+
+      const dataUrl = await domtoimage.toJpeg(container, {
+        quality: 0.98,
+        bgcolor: "#ffffff",
+        width: container.offsetWidth,
+        height: container.offsetHeight,
+      });
+
+      const pdf = new jsPDF("p", "mm", "a4");
+      const pdfWidth = pdf.internal.pageSize.getWidth();
+      const pageHeight = pdf.internal.pageSize.getHeight();
+      const imgHeight = (container.offsetHeight * pdfWidth) / container.offsetWidth;
+
+      let heightLeft = imgHeight;
+      let position = 0;
+
+      pdf.addImage(dataUrl, "JPEG", 0, position, pdfWidth, imgHeight);
+      heightLeft -= pageHeight;
+
+      while (heightLeft > 0) {
+        position = heightLeft - imgHeight;
+        pdf.addPage();
+        pdf.addImage(dataUrl, "JPEG", 0, position, pdfWidth, imgHeight);
+        heightLeft -= pageHeight;
+      }
+
+      pdf.save(`relatorio_padronizado_gestao_faturas_${new Date().getTime()}.pdf`);
+
+      document.body.removeChild(container);
+      showAlert("Sucesso", "Relatório PDF gerado e baixado com sucesso!");
+    } catch (err) {
+      console.error("Erro ao gerar relatório PDF:", err);
+      showAlert("Erro", "Não foi possível gerar o PDF. Tente novamente.");
     } finally {
       setIsGeneratingPDF(false);
     }
@@ -5698,6 +5623,8 @@ export default function App() {
     useState<string>("all");
   const [selectedUsinaMonth, setSelectedUsinaMonth] = useState<string>("all");
   const [selectedUsinaCity, setSelectedUsinaCity] = useState<string>("all");
+  const [usinaUcSearch, setUsinaUcSearch] = useState<string>("");
+  const [isUsinaExportMenuOpen, setIsUsinaExportMenuOpen] = useState<boolean>(false);
   const [reactiveSortField, setReactiveSortField] =
     useState<string>("totalGeral");
   const [reactiveSortDirection, setReactiveSortDirection] = useState<
@@ -5994,14 +5921,21 @@ export default function App() {
         };
       });
       
-      const { error } = await supabase
+      let { error } = await supabase
         .from("uc_mappings")
         .upsert(dbMappings);
         
+      if (error && (error.code === 'PGRST204' || error.message?.includes('endereco'))) {
+        console.warn("[Supabase] Coluna 'endereco' não existe em uc_mappings, tentando upsert sem ela:", error.message);
+        const fallbackMappings = dbMappings.map(({ endereco, ...rest }) => rest);
+        const retry = await supabase.from("uc_mappings").upsert(fallbackMappings);
+        error = retry.error;
+      }
+
       if (error) {
         console.warn("[Firebase] Erro ao salvar mapeamentos na nuvem:", error);
       } else {
-        console.log(`[Firebase] ${dbMappings.length} mapeamentos salvos no Firestore.`);
+        console.log(`[Firebase] ${dbMappings.length} mapeamentos salvos no banco de dados.`);
       }
     } catch (err) {
       console.warn("[Firebase] Erro na sincronização de mapeamentos:", err);
@@ -6190,7 +6124,8 @@ export default function App() {
         .update({
           cidade: mapping.cidade || null,
           gerencia: mapping.gerencia,
-          locins: mapping.locin,
+          locin: mapping.locin,
+          endereco: mapping.endereco || null,
         })
         .eq("uc", mapping.uc);
 
@@ -6208,7 +6143,8 @@ export default function App() {
                 ...bill,
                 cidade: mapping.cidade || bill.cidade,
                 gerencia: mapping.gerencia,
-                locin: mapping.locin, // Changed to match local schema
+                locin: mapping.locin,
+                endereco: mapping.endereco || bill.endereco,
               };
             }
             return bill;
@@ -6233,7 +6169,7 @@ export default function App() {
 
     showConfirm(
       "Sincronizar com Banco de Dados",
-      "Isso irá atualizar as colunas Gerência e LOCIN de TODAS as faturas no banco de dados. Este processo pode demorar alguns minutos. Deseja continuar?",
+      "Isso irá atualizar as colunas Gerência, LOCIN, Cidade e Endereço de TODAS as faturas no banco de dados. Este processo pode demorar alguns minutos. Deseja continuar?",
       async () => {
         setIsSyncingMappings(true);
         setTotalSyncItems(ucMappings.length);
@@ -6249,7 +6185,8 @@ export default function App() {
               .update({
                 cidade: mapping.cidade || null,
                 gerencia: mapping.gerencia,
-                locins: mapping.locin,
+                locin: mapping.locin,
+                endereco: mapping.endereco || null,
               })
               .eq("uc", mapping.uc);
 
@@ -6271,6 +6208,8 @@ export default function App() {
                   ...bill,
                   gerencia: mapping.gerencia,
                   locin: mapping.locin,
+                  cidade: mapping.cidade || bill.cidade,
+                  endereco: mapping.endereco || bill.endereco,
                 };
               }
               return bill;
@@ -6402,29 +6341,21 @@ export default function App() {
       const userId = userData?.user?.id || null;
 
       const dbData = list.map((b) => mapBillDataToDb(b, userId));
-      console.log(`[Firebase Sync] Sincronizando ${dbData.length} faturas em lotes com o Firestore...`);
+      console.log(`[Firebase Sync] Sincronizando ${dbData.length} faturas em lotes com o banco de dados...`);
       
-      const chunkSize = 50;
-      let totalSaved = 0;
-      let lastError: any = null;
+      const res = await upsertBillsBatchToCloud(supabase, dbData, 50);
 
-      for (let i = 0; i < dbData.length; i += chunkSize) {
-        const chunk = dbData.slice(i, i + chunkSize);
-        const { error } = await supabase.from("bills").upsert(chunk);
-        if (error) {
-          lastError = error;
-          console.error(`[Firebase Sync] Erro no lote ${i}-${i + chunk.length}:`, error);
-        } else {
-          totalSaved += chunk.length;
-        }
-      }
-
-      if (lastError) {
-        console.error("[Firebase Sync] Erro na sincronização:", lastError);
-        showAlert("Erro", `Erro ao salvar faturas no Firebase: ${lastError.message}`);
+      if (res.failed > 0 && res.success === 0) {
+        console.error("[Firebase Sync] Erro na sincronização:", res.error);
+        showAlert("Erro", `Erro ao salvar faturas no banco de dados: ${res.error?.message || "Erro desconhecido"}`);
       } else {
-        console.log(`[Firebase Sync] ${totalSaved} faturas sincronizadas com sucesso!`);
-        showAlert("Sucesso", `${totalSaved} faturas foram salvas com sucesso no Firebase Firestore!`);
+        console.log(`[Firebase Sync] ${res.success} faturas sincronizadas com sucesso!`);
+        showAlert(
+          "Sucesso",
+          res.failed > 0
+            ? `${res.success} faturas foram salvas com sucesso no banco de dados! (${res.failed} registros ignorados por inconsistência).`
+            : `${res.success} faturas foram salvas com sucesso no banco de dados na nuvem!`
+        );
         setFetchTrigger((prev) => prev + 1);
       }
     } catch (err: any) {
@@ -6467,14 +6398,6 @@ export default function App() {
         abortController,
       },
     }));
-
-    const apiKey =
-      (typeof process !== "undefined"
-        ? process.env.GEMINI_API_KEY || process.env.API_KEY
-        : "") ||
-      import.meta.env.VITE_GEMINI_API_KEY ||
-      "";
-    const ai = new GoogleGenAI({ apiKey });
 
     try {
       const reader = new FileReader();
@@ -6545,32 +6468,27 @@ export default function App() {
         });
       }, 1000);
 
-      let response;
+      let response: { text?: string };
       try {
-        response = await generateContentWithRetry(ai, {
-          model: "gemini-2.5-flash",
-          contents: [
-            {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: file.type || "application/pdf",
-                    data: base64Data,
-                  },
-                },
-                {
-                  text: "Extraia os dados desta fatura seguindo as instruções do sistema.",
-                },
-              ],
-            },
-          ],
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: AGRUPADORA_SCHEMA,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        const res = await fetch("/api/gemini/agrupadora", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base64Data,
+            mimeType: file.type || "application/pdf",
             systemInstruction: prompt,
-          },
+          }),
+          signal: abortController.signal,
         });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const err = new Error(
+            payload?.error || `Erro HTTP ${res.status} ao processar fatura.`,
+          );
+          (err as any).isQuotaError = Boolean(payload?.isQuotaError);
+          throw err;
+        }
+        response = payload;
       } finally {
         clearInterval(progressInterval);
       }
@@ -6714,408 +6632,80 @@ export default function App() {
   };
 
   const handleExcelImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
 
-    const reader = new FileReader();
-    reader.onload = async (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: "binary" });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false });
+    try {
+      const importedBills: BillData[] = [];
+      const importedFileNames: string[] = [];
 
-        if (data.length < 2) {
-          alert("A planilha está vazia ou não possui dados.");
-          return;
-        }
-
-        const normalizeHeaderKey = (str: any) =>
-          String(str || "")
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, "");
-
-        const COLUMN_ALIASES: Record<string, string> = {
-          nomedoarquivo: "fileName",
-          arquivo: "fileName",
-          filename: "fileName",
-          uc: "uc",
-          unidadeconsumidora: "uc",
-          codigocliente: "uc",
-          matricula: "uc",
-          gerencia: "gerencia",
-          locins: "locin",
-          locin: "locin",
-          cidade: "cidade",
-          municipio: "cidade",
-          endereco: "endereco",
-          endereço: "endereco",
-          enderecocompleto: "endereco",
-          endereçocompleto: "endereco",
-          logradouro: "endereco",
-          rua: "endereco",
-          address: "endereco",
-          local: "endereco",
-          localidade: "endereco",
-          end: "endereco",
-          enderecoimovel: "endereco",
-          endereçodoimovel: "endereco",
-          enderecodoimovel: "endereco",
-          enderecouc: "endereco",
-          endereçouc: "endereco",
-          enderecodaunidade: "endereco",
-          localizacao: "endereco",
-          localização: "endereco",
-          bairro: "endereco",
-          tipo: "tipo",
-          mercado: "mercado",
-          concessionaria: "concessionaria",
-          distribuidora: "concessionaria",
-          mesreferencia: "mesReferencia",
-          mesref: "mesReferencia",
-          mes: "mesReferencia",
-          anoleitura: "anoLeitura",
-          ano: "anoLeitura",
-          vencimento: "dataVencimento",
-          datavencimento: "dataVencimento",
-          notafiscal: "numeroNotaFiscal",
-          numeronotafiscal: "numeroNotaFiscal",
-          nf: "numeroNotaFiscal",
-          modalidadetarifaria: "modalidadeTarifaria",
-          modalidade: "modalidadeTarifaria",
-          subgrupo: "subgrupo",
-          valortotal: "valorTotal",
-          valortotalr: "valorTotal",
-          demandacontratadapontakw: "demandaPontaKW",
-          demandapontakw: "demandaPontaKW",
-          demandacontratadaforapontakw: "demandaForaPontaKW",
-          demandaforapontakw: "demandaForaPontaKW",
-          demandatodosperiodoskw: "demandaTodosPeriodosKW",
-          demandatodosperiodos: "demandaTodosPeriodosKW",
-          demandamedidapontakw: "demandaPotenciaMedidaPonta",
-          valordemandamedidapontar: "valorDemandaPotenciaMedidaPonta",
-          demandamedidaforapontakw: "demandaPotenciaMedidaForaPonta",
-          valordemandamedidaforapontar: "valorDemandaPotenciaMedidaForaPonta",
-          consumoemkwhgrupob: "consumoKwhGrupoB",
-          consumoemkwhgrupobkwh: "consumoKwhGrupoB",
-          consumoemkwhgrupobr: "consumoKwhGrupoB",
-          consumokwhgrupob: "consumoKwhGrupoB",
-          consumogrupobkwh: "consumoKwhGrupoB",
-          consumogrupob: "consumoKwhGrupoB",
-          consumogrupobemkwh: "consumoKwhGrupoB",
-          consumoemkwhb: "consumoKwhGrupoB",
-          consumokwhb: "consumoKwhGrupoB",
-          consumobkwh: "consumoKwhGrupoB",
-          consumob: "consumoKwhGrupoB",
-          consumoativogrupob: "consumoKwhGrupoB",
-          consumofaturadogrupob: "consumoKwhGrupoB",
-          consumomedidogrupob: "consumoKwhGrupoB",
-          consumototalgrupob: "consumoKwhGrupoB",
-          consumodogrupob: "consumoKwhGrupoB",
-          consumoemkwhdogrupob: "consumoKwhGrupoB",
-          consumogrupobr: "consumoKwhGrupoB",
-          valorconsumoemkwhgrupob: "valorConsumoKwhGrupoB",
-          valorconsumoemkwhgrupobr: "valorConsumoKwhGrupoB",
-          valorconsumogrupobr: "valorConsumoKwhGrupoB",
-          valorconsumogrupob: "valorConsumoKwhGrupoB",
-          valorconsumokwhgrupob: "valorConsumoKwhGrupoB",
-          valorconsumokwhgrupobr: "valorConsumoKwhGrupoB",
-          valordoconsumogrupob: "valorConsumoKwhGrupoB",
-          valordoconsumoemkwhgrupob: "valorConsumoKwhGrupoB",
-          valorconsumob: "valorConsumoKwhGrupoB",
-          valorconsumobr: "valorConsumoKwhGrupoB",
-          valorgrupobr: "valorConsumoKwhGrupoB",
-          valorgrupob: "valorConsumoKwhGrupoB",
-          consumorgrupob: "valorConsumoKwhGrupoB",
-          consumorgrupobr: "valorConsumoKwhGrupoB",
-          consumopontakwh: "consumoKwhPonta",
-          valorconsumopontar: "valorConsumoKwhPonta",
-          consumoemkwhintermediaria: "consumoKwhIntermediaria",
-          consumointermediariakwh: "consumoKwhIntermediaria",
-          consumointermediaria: "consumoKwhIntermediaria",
-          consumointermediario: "consumoKwhIntermediaria",
-          consumoforapontakwh: "consumoKwhForaPonta",
-          valorconsumoforapontar: "valorConsumoKwhForaPonta",
-          demandanaoconsumidapontakw: "demandaPotenciaNaoConsumidaPonta",
-          valordemandanaoconsumidapontar: "valorDemandaPotenciaNaoConsumidaPonta",
-          demandanaoconsumidaforapontakw: "demandaPotenciaNaoConsumidaFPonta",
-          valordemandanaoconsumidaforapontar: "valorDemandaPotenciaNaoConsumidaFPonta",
-          ultrapassagempontakw: "demandaPotenciaAtivaUltrapPonta",
-          valorultrapassagempontar: "valorDemandaPotenciaAtivaUltrapPonta",
-          ultrapassagemforapontakw: "demandaPotenciaAtivaUltrapFPonta",
-          valorultrapassagemforapontar: "valorDemandaPotenciaAtivaUltrapFPonta",
-          reativaexcedentepontakvarh: "energiaReativaExcedPonta",
-          valorreativaexcedentepontar: "valorEnergiaReativaExcedPonta",
-          reativaexcedenteforapontakvarh: "energiaReativaExcedFPonta",
-          valorreativaexcedenteforapontar: "valorEnergiaReativaExcedFPonta",
-          gdiouckwh: "energiaAtvInjetadaGDIOUC",
-          valorgdioucr: "valorEnergiaAtvInjetadaGDIOUC",
-          gdimuckwh: "energiaAtvInjetadaGDIMUC",
-          valorgdimucr: "valorEnergiaAtvInjetadaGDIMUC",
-          energiainjetadakwh: "energiaInjetadaKwh",
-          energiacompensadakwh: "energiaCompensadaKwh",
-          saldoacumuladogd: "saldoAcumuladoGD",
-          saldoacumulado: "saldoAcumuladoGD",
-          saldoacumuladogdkwh: "saldoAcumuladoGD",
-          saldoatualgd: "saldoAcumuladoGD",
-          saldoatual: "saldoAcumuladoGD",
-          cipr: "cip",
-          cip: "cip",
-          outrosencargosr: "outrosEncargos",
-          outrosencargos: "outrosEncargos",
-          pisr: "pis",
-          pis: "pis",
-          cofinsr: "cofins",
-          cofins: "cofins",
-          icmsr: "icms",
-          icms: "icms",
-        };
-
-        const headers = data[0] as string[];
-        const rows = data.slice(1) as any[][];
-
-        const newBills: BillData[] = rows
-          .filter((row) => row && row.some((val) => val !== undefined && val !== null && String(val).trim() !== ""))
-          .map((row, index) => {
-            const billData: any = {
-              id: crypto.randomUUID(),
-              fileName: `Importado_${file.name}_Linha_${index + 1}`,
-              status: "processing", // Initial status as processing
-              createdAt: Date.now() + index,
-              tipo: "normal",
-            };
-
-            headers.forEach((header, colIndex) => {
-              const rawHeader = String(header || "").trim();
-              const normHeader = normalizeHeaderKey(rawHeader);
-              const columnDef = EXCEL_COLUMNS.find((c) => c.header === rawHeader || c.key === rawHeader || normalizeHeaderKey(c.header) === normHeader);
-              let targetKey = columnDef ? columnDef.key : COLUMN_ALIASES[normHeader];
-              
-              if (!targetKey) {
-                // Heurística de fallback inteligente para variações de cabeçalho do Grupo B
-                if (normHeader.includes("grupob") || (normHeader.includes("grupo") && normHeader.includes("b"))) {
-                  if (normHeader.includes("valor") || normHeader.includes("r$") || normHeader.includes("rs")) {
-                    targetKey = "valorConsumoKwhGrupoB";
-                  } else if (normHeader.includes("consumo")) {
-                    targetKey = "consumoKwhGrupoB";
-                  }
-                }
-              }
-
-              if (targetKey) {
-                const value = row[colIndex];
-                billData[targetKey] =
-                  value !== undefined && value !== null ? String(value).trim() : "";
-              }
-            });
-
-            // Sincronizar os valores lidos de Grupo B nos respectivos campos
-            const valConsumoB = billData.consumoKwhGrupoB || billData.consumoGrupoB || billData.consumoKwh || "";
-            if (valConsumoB !== "") {
-              const cleanVal = String(valConsumoB).trim();
-              billData.consumoKwhGrupoB = cleanVal;
-              billData.consumoGrupoB = cleanVal;
-              billData.consumoKwh = cleanVal;
-            }
-            if (billData.valorConsumoKwhGrupoB) {
-              billData.valorConsumoKwhGrupoB = String(billData.valorConsumoKwhGrupoB).trim();
-            }
-
-            return billData as BillData;
-          })
-          .map((bill) => {
-            // Apply UC_MIGRATION_MAP & UC normalization
-            if (bill.uc) {
-              bill.uc = normalizeNetworkUc(bill.uc);
-            }
-
-            // Enriquecer com mapeamentos de Gerência, LOCIN, Cidade e Endereço
-            const mapping = ucMappings.find((m) => m.uc === String(bill.uc));
-            if (mapping) {
-              bill.gerencia = mapping.gerencia;
-              bill.locin = mapping.locin;
-              if (!bill.cidade) bill.cidade = mapping.cidade;
-              if (!bill.endereco && mapping.endereco) bill.endereco = mapping.endereco;
-            }
-            if (!bill.endereco) {
-              const knownInfo = ucInfoMap.get(String(bill.uc));
-              if (knownInfo?.endereco) bill.endereco = knownInfo.endereco;
-            }
-
-            // Inserir valores nos respectivos campos do Grupo B
-            const finalConsumoB = bill.consumoKwhGrupoB || bill.consumoGrupoB || bill.consumoKwh || "";
-            if (finalConsumoB !== "") {
-              const cleanVal = String(finalConsumoB).trim();
-              bill.consumoKwhGrupoB = cleanVal;
-              bill.consumoGrupoB = cleanVal;
-              bill.consumoKwh = cleanVal;
-
-              const dP = parseValue(bill.demandaPontaKW);
-              const dFP = parseValue(bill.demandaForaPontaKW);
-              if (dP === 0 && dFP === 0) {
-                if (!bill.subgrupo || bill.subgrupo.trim() === "" || bill.subgrupo === "A4") {
-                  bill.subgrupo = "B3";
-                }
-                if (!bill.tipo || bill.tipo === "normal") {
-                  bill.tipo = "B";
-                }
-                if (!bill.modalidadeTarifaria || bill.modalidadeTarifaria.trim() === "") {
-                  bill.modalidadeTarifaria = "CONVENCIONAL";
-                }
-              }
-            }
-
-            if (bill.valorConsumoKwhGrupoB) {
-              bill.valorConsumoKwhGrupoB = String(bill.valorConsumoKwhGrupoB).trim();
-            }
-
-            // Fix UC 117384 - FÁTIMA DO SUL
-            if (String(bill.uc) === "93604305181") {
-              bill.cidade = "FÁTIMA DO SUL";
-            }
-
-            // Modalidade VERDE não possui demanda contratada na ponta (sempre 0)
-            if ((bill.modalidadeTarifaria || "").toUpperCase().includes("VERDE") || String(bill.uc) === "163738105109") {
-              bill.demandaPontaKW = "0";
-            }
-
-            if (bill.saldoAcumuladoGD) {
-              bill.saldoAcumuladoGD = String(bill.saldoAcumuladoGD).replace(/\./g, "").trim();
-            }
-
-            bill.mercado =
-              bill.uc && UCS_LIVRE_MERCADO_LIVRE.has(String(bill.uc))
-                ? "LIVRE"
-                : "CATIVO";
-            if (bill.uc && UCS_OPER.has(String(bill.uc))) {
-              bill.tipo = "OPER";
-            } else if (
-              bill.uc &&
-              UCS_LIVRE_MERCADO_LIVRE.has(String(bill.uc))
-            ) {
-              let mod = bill.modalidadeTarifaria || "";
-              if (!mod.toUpperCase().includes("LIVRE")) {
-                bill.modalidadeTarifaria = mod ? `${mod} - LIVRE` : "LIVRE";
-              }
-              bill.tipo = "LIVRE";
-            }
-            return bill;
-          });
-
-        // Add to state immediately as "processing"
-        setBills((prev) => [...prev, ...newBills]);
-
-        if (isSupabaseConfigured) {
-          try {
-            const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
-            const userId = userData?.user?.id || null;
-            
-            // Map the dbData forcing it to completed for the DB if we want, or leaving as processing?
-            // Usually we want the DB to reflect 'completed' once the file is fully processed.
-            const completedBills = newBills.map((b) => {
-              const normMes = formatMonth(b.mesReferencia);
-              const cleanUc = String(b.uc || "").replace(/\D/g, "");
-              const deterministicId =
-                cleanUc && normMes && b.anoLeitura
-                  ? `${cleanUc}_${normMes}_${b.anoLeitura}`
-                  : b.id;
-              return { ...b, id: deterministicId, status: "completed" as const };
-            });
-            const dbData = completedBills.map((bill) => mapBillDataToDb(bill, userId));
-            
-            console.log(`[Firebase] Gravando ${dbData.length} faturas importadas em lotes...`);
-            const chunkSize = 50;
-            let totalSaved = 0;
-            let lastError: any = null;
-
-            for (let i = 0; i < dbData.length; i += chunkSize) {
-              const chunk = dbData.slice(i, i + chunkSize);
-              let { error } = await supabase.from("bills").upsert(chunk);
-              if (
-                error &&
-                (error.message.includes("data_vencimento") ||
-                  error.message.includes("mercado") ||
-                  error.message.includes("gerencia") ||
-                  error.message.includes("locins") ||
-                  error.message.includes("consumo_kwh_grupo_b") ||
-                  error.message.includes("valor_consumo_kwh_grupo_b") ||
-                  error.message.includes("saldo_acumulado_gd") ||
-                  error.message.includes("consumo_kwh_intermediaria") ||
-                  error.message.includes("endereco") ||
-                  error.details?.includes("data_vencimento") ||
-                  error.details?.includes("mercado") ||
-                  error.details?.includes("gerencia") ||
-                  error.details?.includes("locins") ||
-                  error.details?.includes("consumo_kwh_grupo_b") ||
-                  error.details?.includes("valor_consumo_kwh_grupo_b") ||
-                  error.details?.includes("saldo_acumulado_gd") ||
-                  error.details?.includes("consumo_kwh_intermediaria") ||
-                  error.details?.includes("endereco") ||
-                  error.code === "PGRST204")
-              ) {
-                const fallbackChunk = chunk.map((d: any) => {
-                  const {
-                    data_vencimento,
-                    mercado,
-                    gerencia,
-                    locins,
-                    consumo_kwh_grupo_b,
-                    valor_consumo_kwh_grupo_b,
-                    saldo_acumulado_gd,
-                    consumo_kwh_intermediaria,
-                    endereco,
-                    user_id,
-                    ...rest
-                  } = d;
-                  if (consumo_kwh_grupo_b) rest.consumo_kwh_ponta = consumo_kwh_grupo_b;
-                  if (valor_consumo_kwh_grupo_b) rest.valor_consumo_kwh_ponta = valor_consumo_kwh_grupo_b;
-                  return rest;
-                });
-                const fallbackRes = await supabase.from("bills").upsert(fallbackChunk);
-                error = fallbackRes.error;
-              }
-
-              if (error) {
-                lastError = error;
-                console.error(`[Firebase] Erro no lote ${i}-${i + chunk.length}:`, error);
-              } else {
-                totalSaved += chunk.length;
-              }
-            }
-
-            if (lastError) {
-              console.error("[Firebase] Erro ao salvar faturas importadas:", lastError);
-              showAlert(
-                "Atenção na Gravação da Nuvem",
-                `Foram lidas ${dbData.length} faturas, mas ${dbData.length - totalSaved} não puderam ser gravadas na nuvem: ${lastError.message || "Erro desconhecido"}.`,
-              );
-            } else {
-              console.log(`[Firebase] ${totalSaved} faturas importadas gravadas com sucesso no banco de dados.`);
-            }
-          } catch (err) {
-            console.error("[Firebase] Erro inesperado ao gravar faturas importadas:", err);
-          }
-        }
-
-        // Update status to "completed" in local state
-        setBills((prev) => 
-          deduplicateBills(
-            prev.map((b) => 
-              newBills.some((nb) => nb.id === b.id) ? { ...b, status: "completed" as const } : b
-            )
-          )
+      for (const file of files) {
+        const result = await readSpreadsheetFile(
+          file,
+          ucMappings,
+          ucInfoMap,
+          UCS_LIVRE_MERCADO_LIVRE,
+          UCS_OPER
         );
-        
-        alert(`${newBills.length} faturas importadas com sucesso!`);
-      } catch (error) {
-        console.error("Erro ao importar planilha:", error);
-        alert("Erro ao processar o arquivo Excel.");
+        if (result.bills && result.bills.length > 0) {
+          importedBills.push(...result.bills);
+          importedFileNames.push(file.name);
+        }
       }
-    };
-    reader.readAsBinaryString(file);
+
+      if (importedBills.length === 0) {
+        showAlert("Atenção", "As planilhas selecionadas estão vazias ou nenhuma fatura válida foi encontrada.");
+        return;
+      }
+
+      // 1. Grava no banco de dados na nuvem (Supabase)
+      if (isSupabaseConfigured) {
+        try {
+          const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+          const userId = userData?.user?.id || null;
+          const dbData = importedBills.map((bill) => mapBillDataToDb(bill, userId));
+
+          console.log(`[Cloud DB] Gravando ${dbData.length} faturas importadas em lotes...`);
+          const res = await upsertBillsBatchToCloud(supabase, dbData, 50);
+
+          if (res.failed > 0 && res.success === 0) {
+            console.error("[Cloud DB] Erro ao salvar faturas importadas:", res.error);
+            showAlert(
+              "Atenção na Gravação da Nuvem",
+              `Foram lidas ${dbData.length} faturas, mas não puderam ser gravadas na nuvem: ${res.error?.message || "Erro desconhecido"}.`
+            );
+          } else {
+            console.log(`[Cloud DB] ${res.success} faturas importadas gravadas com sucesso no banco de dados.`);
+          }
+        } catch (err) {
+          console.error("[Cloud DB] Erro inesperado ao gravar faturas importadas:", err);
+        }
+      }
+
+      // 2. Atualiza estado e persiste no IndexedDB (localforage)
+      setBills((prev) => {
+        const merged = deduplicateBills([...prev, ...importedBills]);
+        localforage.setItem("sanesul_bills_data", merged).catch(console.warn);
+        return merged;
+      });
+
+      const distinctMonths = Array.from(
+        new Set(importedBills.map((b) => `${formatMonth(b.mesReferencia)}/${b.anoLeitura}`))
+      ).filter((m) => m !== "/");
+
+      showAlert(
+        "Importação Concluída",
+        `Foram importadas ${importedBills.length} faturas de ${importedFileNames.length} planilha(s) (${distinctMonths.length} mês(es): ${distinctMonths.join(", ")}) com sucesso e sincronizadas com o banco de dados!`
+      );
+    } catch (error: any) {
+      console.error("Erro ao importar planilha:", error);
+      showAlert("Erro na Importação", error?.message || "Erro ao processar o arquivo Excel.");
+    } finally {
+      if (e.target) {
+        e.target.value = "";
+      }
+    }
   };
 
   const addFiles = (files: FileList | File[], concessionaria?: string) => {
@@ -8428,60 +8018,28 @@ export default function App() {
           updatedBill.id = dbData.id;
         }
 
-        // Upsert record directly with deterministic key (avoids prior delete query overhead)
+        // Upsert record directly with clean payload
+        const cleanPayload = cleanBillForCloudDb(dbData);
         let { error: insertError } = await supabase
           .from("bills")
-          .upsert(dbData);
+          .upsert([cleanPayload]);
 
-          if (
-            insertError &&
-            (insertError.message.includes("data_vencimento") ||
-              insertError.message.includes("mercado") ||
-              insertError.message.includes("gerencia") ||
-              insertError.message.includes("locins") ||
-              insertError.message.includes("consumo_kwh_grupo_b") ||
-              insertError.message.includes("valor_consumo_kwh_grupo_b") ||
-              insertError.message.includes("saldo_acumulado_gd") ||
-              insertError.message.includes("consumo_kwh_intermediaria") ||
-              insertError.details?.includes("data_vencimento") ||
-              insertError.details?.includes("mercado") ||
-              insertError.details?.includes("gerencia") ||
-              insertError.details?.includes("locins") ||
-              insertError.details?.includes("consumo_kwh_grupo_b") ||
-              insertError.details?.includes("valor_consumo_kwh_grupo_b") ||
-              insertError.details?.includes("saldo_acumulado_gd") ||
-              insertError.details?.includes("consumo_kwh_intermediaria") ||
-              insertError.code === "PGRST204")
-          ) {
-            console.warn(
-              "Colunas novas não suportadas pelo schema antigo. Inserindo sem elas...",
-            );
-            const {
-              data_vencimento,
-              mercado,
-              gerencia,
-              locins,
-              consumo_kwh_grupo_b,
-              valor_consumo_kwh_grupo_b,
-              saldo_acumulado_gd,
-              consumo_kwh_intermediaria,
-              endereco,
-              user_id,
-              ...fallbackData
-            } = dbData;
-            if (consumo_kwh_grupo_b) fallbackData.consumo_kwh_ponta = consumo_kwh_grupo_b;
-            if (valor_consumo_kwh_grupo_b) fallbackData.valor_consumo_kwh_ponta = valor_consumo_kwh_grupo_b;
-            const fallbackRes = await supabase
-              .from("bills")
-              .upsert(fallbackData);
-            insertError = fallbackRes.error;
-          }
-
-          if (insertError) {
-            console.error("Erro ao salvar fatura no Firebase:", insertError);
+        if (insertError) {
+          console.error("Erro ao salvar fatura no banco de dados:", insertError);
+          // Tenta novamente garantindo sanitização estrita de colunas sem descartar dados
+          const strictlyClean: Record<string, any> = {};
+          ALLOWED_DB_COLUMNS.forEach((col) => {
+            if (cleanPayload[col] !== undefined && cleanPayload[col] !== null) {
+              strictlyClean[col] = String(cleanPayload[col]);
+            }
+          });
+          const { error: retryError } = await supabase.from("bills").upsert([strictlyClean]);
+          if (retryError) {
+            console.error("Falha ao salvar fatura no banco:", retryError);
             updatedBill.status = "error";
             updatedBill.error = insertError.message || "Erro ao salvar no banco de dados.";
           }
+        }
       }
 
       setBills((prev) =>
@@ -9668,26 +9226,42 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const exportToCSV = () => {
-    let completedBills = bills.filter((b) => b.status === "completed");
+  const getSortedBillsForExport = (forceAllMonths = false) => {
+    let list = bills.filter((b) => b.status === "completed");
 
-    // Determine if a specific month/reference is selected manually
     let targetMonth = "all";
-    if (activeTab === "faturas" && filterReference !== "all") {
-      targetMonth = filterReference;
-    } else if (activeTab === "relatorio" && selectedRelatorioMonth !== "all") {
-      targetMonth = selectedRelatorioMonth;
-    } else if (activeTab === "dashboard" && selectedMonth !== "all") {
-      targetMonth = selectedMonth;
-    } else if (filterReference !== "all") {
-      targetMonth = filterReference;
+    if (!forceAllMonths) {
+      if (activeTab === "faturas") {
+        targetMonth = filterReference;
+      } else if (activeTab === "relatorio") {
+        targetMonth = selectedRelatorioMonth;
+      } else if (activeTab === "dashboard") {
+        targetMonth = selectedMonth;
+      }
     }
 
     if (targetMonth !== "all") {
-      completedBills = completedBills.filter(
+      list = list.filter(
         (b) => `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}` === targetMonth,
       );
     }
+
+    // Ordena cronologicamente por Ano -> Mês -> UC para garantir todos os meses estruturados
+    const sorted = [...list].sort((a, b) => {
+      const yA = parseInt(String(a.anoLeitura || "0"), 10) || 0;
+      const yB = parseInt(String(b.anoLeitura || "0"), 10) || 0;
+      if (yA !== yB) return yA - yB;
+      const mA = getMonthNumber(formatMonth(a.mesReferencia));
+      const mB = getMonthNumber(formatMonth(b.mesReferencia));
+      if (mA !== mB) return mA - mB;
+      return String(a.uc || "").localeCompare(String(b.uc || ""));
+    });
+
+    return { sorted, targetMonth };
+  };
+
+  const exportToCSV = (forceAllMonths = false) => {
+    const { sorted: completedBills, targetMonth } = getSortedBillsForExport(forceAllMonths);
 
     if (completedBills.length === 0) {
       showAlert(
@@ -9757,14 +9331,12 @@ export default function App() {
     ];
 
     const formatCSVValue = (val: any) => {
-      if (val === null || val === undefined) return "";
-      let str = String(val);
-      // If it looks like a number with a dot, replace it with a comma for Brazilian Excel
+      if (val === null || val === undefined) return '""';
+      let str = String(val).replace(/[\r\n]+/g, " ").trim();
       if (!isNaN(Number(val)) && str.includes(".") && !str.includes(",")) {
         str = str.replace(".", ",");
       }
-      // Replace any existing semicolons to avoid breaking the CSV structure
-      str = str.replace(/;/g, ",");
+      str = str.replace(/;/g, ",").replace(/"/g, '""');
       return `"${str}"`;
     };
 
@@ -9775,7 +9347,7 @@ export default function App() {
         b.gerencia || getGerencia(String(b.uc)),
         b.locin || getLocin(String(b.uc)),
         getCidade(String(b.uc), b.cidade),
-        b.endereco || "",
+        b.endereco || getEndereco(String(b.uc)) || "",
         b.tipo || "",
         b.mercado || (UCS_LIVRE_MERCADO_LIVRE.has(String(b.uc)) ? "LIVRE" : "CATIVO"),
         b.concessionaria
@@ -9785,7 +9357,7 @@ export default function App() {
               ? "ELEKTRO"
               : b.concessionaria
           : "",
-        b.mesReferencia,
+        formatMonth(b.mesReferencia) || b.mesReferencia,
         b.anoLeitura,
         b.dataVencimento || "",
         b.numeroNotaFiscal || "",
@@ -9833,8 +9405,6 @@ export default function App() {
       ];
     });
 
-    // Use semicolon as delimiter for better compatibility with Excel in many locales (like Brazil)
-    // Add UTF-8 BOM (\uFEFF) to ensure Excel recognizes the encoding
     const csvContent =
       "\uFEFF" +
       [
@@ -9847,8 +9417,8 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const fileName =
       targetMonth !== "all"
-        ? `extracao_faturas_${targetMonth.replace("/", "_")}_${new Date().toISOString().split("T")[0]}.csv`
-        : `extracao_faturas_consolidado_${new Date().toISOString().split("T")[0]}.csv`;
+        ? `extracao_faturas_${targetMonth.replace(/\s*\/\s*/g, "_")}_${new Date().toISOString().split("T")[0]}.csv`
+        : `extracao_faturas_todos_os_meses_${new Date().toISOString().split("T")[0]}.csv`;
 
     link.setAttribute("href", url);
     link.setAttribute("download", fileName);
@@ -9857,6 +9427,132 @@ export default function App() {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  const exportToExcel = (forceAllMonths = false) => {
+    const { sorted: completedBills, targetMonth } = getSortedBillsForExport(forceAllMonths);
+
+    if (completedBills.length === 0) {
+      showAlert(
+        "Exportação",
+        targetMonth !== "all"
+          ? `Não há faturas concluídas para exportar no mês selecionado (${targetMonth}).`
+          : "Não há faturas concluídas para exportar.",
+      );
+      return;
+    }
+
+    const sheetRows = completedBills.map((b) => ({
+      "Nome do Arquivo": b.fileName || "",
+      "UC": b.uc || "",
+      "Gerência": b.gerencia || getGerencia(String(b.uc)),
+      "LOCINS": b.locin || getLocin(String(b.uc)),
+      "Cidade": getCidade(String(b.uc), b.cidade),
+      "Endereço": b.endereco || getEndereco(String(b.uc)) || "",
+      "Tipo": b.tipo || "",
+      "Mercado": b.mercado || (UCS_LIVRE_MERCADO_LIVRE.has(String(b.uc)) ? "LIVRE" : "CATIVO"),
+      "Concessionária": b.concessionaria || "",
+      "Mês Referência": formatMonth(b.mesReferencia) || b.mesReferencia || "",
+      "Ano Leitura": b.anoLeitura || "",
+      "Vencimento": b.dataVencimento || "",
+      "Nota Fiscal": b.numeroNotaFiscal || "",
+      "Modalidade Tarifária": b.modalidadeTarifaria || "",
+      "Subgrupo": b.subgrupo || "",
+      "Valor Total (R$)": parseValue(b.valorTotal),
+      "Consumo em kWh (Grupo B)": parseValue(b.consumoKwhGrupoB || b.consumoGrupoB || (b.tipo === "B" ? b.consumoKwh : "")),
+      "Valor Consumo Grupo B (R$)": parseValue(b.valorConsumoKwhGrupoB),
+      "Consumo em kWh - Intermediária": parseValue(b.consumoKwhIntermediaria),
+      "Demanda Contratada Ponta (kW)": parseValue(b.demandaPontaKW),
+      "Demanda Contratada Fora Ponta (kW)": parseValue(b.demandaForaPontaKW),
+      "Demanda Todos os Períodos (kW)": parseValue(b.demandaTodosPeriodosKW),
+      "Demanda Medida Ponta (kW)": parseValue(b.demandaPotenciaMedidaPonta),
+      "Valor Demanda Medida Ponta (R$)": parseValue(b.valorDemandaPotenciaMedidaPonta),
+      "Demanda Medida Fora Ponta (kW)": parseValue(b.demandaPotenciaMedidaForaPonta),
+      "Valor Demanda Medida Fora Ponta (R$)": parseValue(b.valorDemandaPotenciaMedidaForaPonta),
+      "Consumo Ponta (kWh)": parseValue(b.consumoKwhPonta),
+      "Valor Consumo Ponta (R$)": parseValue(b.valorConsumoKwhPonta),
+      "Consumo Fora Ponta (kWh)": parseValue(b.consumoKwhForaPonta),
+      "Valor Consumo Fora Ponta (R$)": parseValue(b.valorConsumoKwhForaPonta),
+      "Demanda Não Consumida Ponta (kW)": parseValue(b.demandaPotenciaNaoConsumidaPonta),
+      "Valor Demanda Não Consumida Ponta (R$)": parseValue(b.valorDemandaPotenciaNaoConsumidaPonta),
+      "Demanda Não Consumida Fora Ponta (kW)": parseValue(b.demandaPotenciaNaoConsumidaFPonta),
+      "Valor Demanda Não Consumida Fora Ponta (R$)": parseValue(b.valorDemandaPotenciaNaoConsumidaFPonta),
+      "Ultrapassagem Ponta (kW)": parseValue(b.demandaPotenciaAtivaUltrapPonta),
+      "Valor Ultrapassagem Ponta (R$)": parseValue(b.valorDemandaPotenciaAtivaUltrapPonta),
+      "Ultrapassagem Fora Ponta (kW)": parseValue(b.demandaPotenciaAtivaUltrapFPonta),
+      "Valor Ultrapassagem Fora Ponta (R$)": parseValue(b.valorDemandaPotenciaAtivaUltrapFPonta),
+      "Reativa Excedente Ponta (kVArh)": parseValue(b.energiaReativaExcedPonta),
+      "Valor Reativa Excedente Ponta (R$)": parseValue(b.valorEnergiaReativaExcedPonta),
+      "Reativa Excedente Fora Ponta (kVArh)": parseValue(b.energiaReativaExcedFPonta),
+      "Valor Reativa Excedente Fora Ponta (R$)": parseValue(b.valorEnergiaReativaExcedFPonta),
+      "GDI oUC (kWh)": parseValue(b.energiaAtvInjetadaGDIOUC),
+      "Valor GDI oUC (R$)": parseValue(b.valorEnergiaAtvInjetadaGDIOUC),
+      "GDI mUC (kWh)": parseValue(b.energiaAtvInjetadaGDIMUC),
+      "Valor GDI mUC (R$)": parseValue(b.valorEnergiaAtvInjetadaGDIMUC),
+      "Energia Injetada (kWh)": parseValue(b.energiaInjetadaKwh || b.energiaAtvInjetadaGDIOUC),
+      "Energia Compensada (kWh)": parseValue(b.energiaCompensadaKwh || b.energiaAtvInjetadaGDIMUC),
+      "Saldo Acumulado GD": parseValue(b.saldoAcumuladoGD),
+      "CIP (R$)": parseValue(b.cip),
+      "Outros Encargos (R$)": parseValue(b.outrosEncargos),
+      "PIS (R$)": parseValue(b.pis),
+      "COFINS (R$)": parseValue(b.cofins),
+      "ICMS (R$)": parseValue(b.icms),
+    }));
+
+    // Aba de Resumo Mensal para conferência imediata de todos os meses exportados
+    const monthlySummaryMap = new Map<string, { mesAno: string; sortKey: number; faturas: number; consumoTotalKwh: number; injetadoTotalKwh: number; economiaGdR$: number; valorTotalR$: number }>();
+    completedBills.forEach((b) => {
+      const mName = formatMonth(b.mesReferencia) || b.mesReferencia || "N/A";
+      const yr = parseInt(String(b.anoLeitura || "0"), 10) || 0;
+      const mNum = getMonthNumber(mName);
+      const key = `${mName} / ${b.anoLeitura}`;
+      const curr = monthlySummaryMap.get(key) || {
+        mesAno: key,
+        sortKey: yr * 100 + mNum,
+        faturas: 0,
+        consumoTotalKwh: 0,
+        injetadoTotalKwh: 0,
+        economiaGdR$: 0,
+        valorTotalR$: 0,
+      };
+      curr.faturas += 1;
+      curr.consumoTotalKwh +=
+        parseValue(b.consumoKwhPonta) +
+        parseValue(b.consumoKwhForaPonta) +
+        parseValue(b.consumoKwhIntermediaria) +
+        parseValue(b.consumoKwhGrupoB || b.consumoGrupoB || b.consumoKwh);
+      curr.injetadoTotalKwh +=
+        parseValue(b.energiaAtvInjetadaGDIOUC) + parseValue(b.energiaAtvInjetadaGDIMUC);
+      curr.economiaGdR$ +=
+        Math.abs(parseValue(b.valorEnergiaAtvInjetadaGDIOUC)) +
+        Math.abs(parseValue(b.valorEnergiaAtvInjetadaGDIMUC));
+      curr.valorTotalR$ += parseValue(b.valorTotal);
+      monthlySummaryMap.set(key, curr);
+    });
+
+    const summaryRows = Array.from(monthlySummaryMap.values())
+      .sort((a, b) => a.sortKey - b.sortKey)
+      .map((s) => ({
+        "Mês / Ano": s.mesAno,
+        "Qtd. Faturas": s.faturas,
+        "Consumo Total (kWh)": Math.round(s.consumoTotalKwh * 100) / 100,
+        "Créditos Compensados GD (kWh)": Math.round(s.injetadoTotalKwh * 100) / 100,
+        "Economia GD (R$)": Math.round(s.economiaGdR$ * 100) / 100,
+        "Valor Faturado Total (R$)": Math.round(s.valorTotalR$ * 100) / 100,
+      }));
+
+    const wb = XLSX.utils.book_new();
+    const wsBills = XLSX.utils.json_to_sheet(sheetRows);
+    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+    XLSX.utils.book_append_sheet(wb, wsSummary, "Resumo por Mês");
+    XLSX.utils.book_append_sheet(wb, wsBills, "Todas as Faturas");
+
+    const fileName =
+      targetMonth !== "all"
+        ? `faturas_${targetMonth.replace(/\s*\/\s*/g, "_")}_${new Date().toISOString().split("T")[0]}.xlsx`
+        : `faturas_todos_os_meses_${new Date().toISOString().split("T")[0]}.xlsx`;
+
+    XLSX.writeFile(wb, fileName);
   };
 
   const exportRelatorioToCSV = () => {
@@ -10463,6 +10159,381 @@ export default function App() {
 
   const COLORS = ["#0054A6", "#00AEEF", "#1E293B", "#64748B"];
 
+  // Índice pré-calculado O(N) de consumo mensal por UC (recalculado apenas quando completedBills muda)
+  const ucMonthlyConsumoIndex = useMemo(() => {
+    const billsByUcKey = new Map<string, any[]>();
+
+    for (let i = 0; i < completedBills.length; i++) {
+      const b = completedBills[i];
+      if (!b || !b.uc) continue;
+      const rawUc = String(b.uc).trim();
+      const digits = rawUc.replace(/\D/g, "");
+      const cleanUc = rawUc.replace(/[\.\-\/\s]/g, "");
+      const migUc = UC_MIGRATION_MAP[rawUc] || (digits ? UC_MIGRATION_MAP[digits] : "") || rawUc;
+      const migDigits = String(migUc).replace(/\D/g, "");
+
+      const keys = new Set([rawUc, digits, cleanUc, migUc, migDigits].filter(Boolean));
+      keys.forEach((key) => {
+        let arr = billsByUcKey.get(key);
+        if (!arr) {
+          arr = [];
+          billsByUcKey.set(key, arr);
+        }
+        arr.push(b);
+      });
+    }
+
+    const getBillConsumo = (b: any): number => {
+      if (!b) return 0;
+      const ponta = parseValue(b.consumoKwhPonta ?? b.consumo_kwh_ponta);
+      const foraPonta = parseValue(b.consumoKwhForaPonta ?? b.consumo_kwh_fora_ponta);
+      const inter = parseValue(b.consumoKwhIntermediaria ?? b.consumo_kwh_intermediaria);
+      const grupoB = parseValue(
+        b.consumoKwhGrupoB ??
+          b.consumo_kwh_grupo_b ??
+          b.consumoGrupoB ??
+          b.consumo_grupo_b
+      );
+      const totalPostos = ponta + foraPonta + inter + grupoB;
+      if (totalPostos > 0) return totalPostos;
+
+      const cKwh = parseValue(b.consumoKwh ?? b.consumo_kwh ?? b.consumoTotal ?? b.consumo_total);
+      if (cKwh > 0) return cKwh;
+
+      const cComp = parseValue(b.energiaCompensadaKwh ?? b.energia_compensada_kwh);
+      if (cComp > 0) return cComp;
+
+      return 0;
+    };
+
+    const extractYearAndMonth = (b: any) => {
+      let year = parseInt(String(b.anoLeitura || b.ano_leitura || ""), 10) || 0;
+      let month = getMonthNumber(b.mesReferencia || b.mes_referencia);
+
+      const refStr = String(b.mesReferencia || b.mes_referencia || "").trim();
+      if (year === 0 && refStr) {
+        const match = refStr.match(/(20\d\d)/);
+        if (match) year = parseInt(match[1], 10);
+      }
+      if (month === 0 && refStr) {
+        const slashParts = refStr.split(/[\/\-\.]/);
+        if (slashParts.length >= 2) {
+          const p0 = parseInt(slashParts[0], 10);
+          const p1 = parseInt(slashParts[1], 10);
+          if (p0 >= 1 && p0 <= 12) {
+            month = p0;
+            if (year === 0 && p1 >= 2000) year = p1;
+          } else if (p1 >= 1 && p1 <= 12) {
+            month = p1;
+            if (year === 0 && p0 >= 2000) year = p0;
+          }
+        }
+      }
+
+      const vencStr = String(b.dataVencimento || b.data_vencimento || "").trim();
+      if ((month === 0 || year === 0) && vencStr) {
+        const parts = vencStr.split(/[\/\-\.]/);
+        if (parts.length >= 2) {
+          if (month === 0) month = parseInt(parts[1], 10) || 0;
+          if (year === 0 && parts[2]) year = parseInt(parts[2], 10) || 0;
+        }
+      }
+
+      return { year, month };
+    };
+
+    const monthlyByKeyCache = new Map<
+      string,
+      Array<{ year: number; month: number; consumo: number; label: string }>
+    >();
+
+    const getMonthlyListForUc = (ucCode: string, extraBills?: any[]) => {
+      const targetRaw = String(ucCode).trim();
+      if (!extraBills || extraBills.length === 0) {
+        const cached = monthlyByKeyCache.get(targetRaw);
+        if (cached) return cached;
+      }
+
+      const targetDigits = targetRaw.replace(/\D/g, "");
+      const targetClean = targetRaw.replace(/[\.\-\/\s]/g, "");
+      const targetMig =
+        UC_MIGRATION_MAP[targetRaw] ||
+        (targetDigits ? UC_MIGRATION_MAP[targetDigits] : "") ||
+        targetRaw;
+      const targetMigDigits = String(targetMig).replace(/\D/g, "");
+
+      const lookupKeys = new Set(
+        [targetRaw, targetDigits, targetClean, targetMig, targetMigDigits].filter(Boolean)
+      );
+
+      const uniqueBillsMap = new Map<string, any>();
+      if (extraBills) {
+        for (let i = 0; i < extraBills.length; i++) {
+          const b = extraBills[i];
+          const id = b.id || `${b.uc}_${b.mesReferencia}_${b.anoLeitura}_${b.fileName || ""}`;
+          if (!uniqueBillsMap.has(id)) uniqueBillsMap.set(id, b);
+        }
+      }
+      lookupKeys.forEach((k) => {
+        const list = billsByUcKey.get(k);
+        if (!list) return;
+        for (let i = 0; i < list.length; i++) {
+          const b = list[i];
+          const id = b.id || `${b.uc}_${b.mesReferencia}_${b.anoLeitura}_${b.fileName || ""}`;
+          if (!uniqueBillsMap.has(id)) uniqueBillsMap.set(id, b);
+        }
+      });
+
+      const monthlyConsumoMap: Record<
+        string,
+        { year: number; month: number; consumo: number; label: string }
+      > = {};
+      let idx = 0;
+      uniqueBillsMap.forEach((b) => {
+        const consumo = getBillConsumo(b);
+        const { year, month } = extractYearAndMonth(b);
+        const key =
+          month > 0 && year > 0
+            ? `${year}-${String(month).padStart(2, "0")}`
+            : b.mesReferencia
+              ? String(b.mesReferencia).trim()
+              : `mes_${idx++}`;
+
+        if (!monthlyConsumoMap[key]) {
+          monthlyConsumoMap[key] = { year, month, consumo: 0, label: key };
+        }
+        monthlyConsumoMap[key].consumo += consumo;
+      });
+
+      const sortedList = Object.values(monthlyConsumoMap).sort((a, b) => {
+        if (a.year !== b.year) return b.year - a.year;
+        if (a.month !== b.month) return b.month - a.month;
+        return b.label.localeCompare(a.label);
+      });
+
+      monthlyByKeyCache.set(targetRaw, sortedList);
+      return sortedList;
+    };
+
+    return { getMonthlyListForUc };
+  }, [completedBills, parseValue]);
+
+  // Dados memoizados da aba Monitoramento Usinas (evita recálculo pesado a cada digitação ou re-render)
+  const usinasMonitoramentoData = useMemo(() => {
+    if (currentPage !== "sistema" || activeTab !== "monitoramento_usinas") {
+      return { usinasArray: [] as any[], availableUsinaCities: [] as string[] };
+    }
+
+    // Trigger reactive re-evaluations when classification overrides happen
+    void ucsTrigger;
+
+    const injectedBills = completedBills.filter((b) => {
+      const monthYear = `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}`;
+      if (selectedUsinaMonth !== "all" && monthYear !== selectedUsinaMonth) return false;
+      const injOuc = parseValue(b.energiaAtvInjetadaGDIOUC);
+      const injMuc = parseValue(b.energiaAtvInjetadaGDIMUC);
+      const saldoGd = parseValue(b.saldoAcumuladoGD);
+      return (
+        injOuc > 0 ||
+        injMuc > 0 ||
+        saldoGd > 0 ||
+        isUcPPP(String(b.uc), monthYear) ||
+        UCS_USINA.has(String(b.uc))
+      );
+    });
+
+    const usinasDataObj = injectedBills.reduce((acc, bill) => {
+      const uc = String(bill.uc);
+      if (!acc[uc]) {
+        const classification = isUcPPP(
+          uc,
+          `${formatMonth(bill.mesReferencia)} / ${bill.anoLeitura}`
+        )
+          ? "PPP"
+          : UCS_USINA.has(uc)
+            ? "SANESUL"
+            : "OUTRO";
+        acc[uc] = {
+          uc,
+          locin: getLocin(uc),
+          gerencia: getGerencia(uc),
+          cidade: getCidade(uc, bill.cidade),
+          classification,
+          totalConsumoKwh: 0,
+          totalInjetadaOuc: 0,
+          totalValorOuc: 0,
+          totalInjetadaMuc: 0,
+          totalValorMuc: 0,
+          saldoAcumuladoGD: 0,
+          billsCount: 0,
+          _bills: [],
+        };
+      }
+      const billConsumo =
+        parseValue(bill.consumoKwhPonta) +
+        parseValue(bill.consumoKwhForaPonta) +
+        parseValue(bill.consumoKwhIntermediaria) +
+        parseValue(bill.consumoKwhGrupoB || bill.consumoGrupoB || bill.consumoKwh);
+      acc[uc].totalConsumoKwh += billConsumo;
+      acc[uc].totalInjetadaOuc += parseValue(bill.energiaAtvInjetadaGDIOUC);
+      acc[uc].totalValorOuc += parseValue(bill.valorEnergiaAtvInjetadaGDIOUC);
+      acc[uc].totalInjetadaMuc += parseValue(bill.energiaAtvInjetadaGDIMUC);
+      acc[uc].totalValorMuc += parseValue(bill.valorEnergiaAtvInjetadaGDIMUC);
+      acc[uc]._bills.push(bill);
+      acc[uc].billsCount += 1;
+      return acc;
+    }, {} as Record<string, any>);
+
+    let expectedPPPs: string[] = [];
+    let hasMonthlyOverride = false;
+    if (selectedUsinaMonth !== "all" && typeof window !== "undefined") {
+      const overrides = getPppMonthlyOverrides();
+      if (Array.isArray(overrides[selectedUsinaMonth])) {
+        expectedPPPs = overrides[selectedUsinaMonth];
+        hasMonthlyOverride = true;
+      }
+    }
+    if (!hasMonthlyOverride) {
+      expectedPPPs = Array.from(UCS_PPP);
+    }
+
+    const expectedUsinas = Array.from(UCS_USINA);
+
+    [
+      ...expectedPPPs.map((uc) => ({ uc, type: "PPP" })),
+      ...expectedUsinas.map((uc) => ({ uc, type: "SANESUL" })),
+    ].forEach(({ uc, type }) => {
+      if (!usinasDataObj[uc]) {
+        usinasDataObj[uc] = {
+          uc,
+          locin: getLocin(uc),
+          gerencia: getGerencia(uc),
+          cidade: getCidade(uc),
+          classification: type,
+          totalConsumoKwh: 0,
+          totalInjetadaOuc: 0,
+          totalValorOuc: 0,
+          totalInjetadaMuc: 0,
+          totalValorMuc: 0,
+          saldoAcumuladoGD: 0,
+          billsCount: 0,
+          _bills: [],
+        };
+      }
+    });
+
+    let targetMonthVal = 0;
+    if (selectedUsinaMonth !== "all") {
+      const [selMonthName, selYearStr] = selectedUsinaMonth.split("/").map((s) => s.trim());
+      const selYear = parseInt(selYearStr, 10) || 0;
+      const selMonth = getMonthNumber(selMonthName);
+      if (selYear > 0 && selMonth > 0) {
+        targetMonthVal = selYear * 100 + selMonth;
+      }
+    }
+
+    Object.values(usinasDataObj).forEach((item: any) => {
+      if (item._bills && item._bills.length > 0) {
+        if (selectedUsinaMonth !== "all") {
+          item.saldoAcumuladoGD = item._bills.reduce(
+            (sum: number, b: any) => sum + parseValue(b.saldoAcumuladoGD),
+            0
+          );
+        } else {
+          const sortedBills = [...item._bills].sort((a: any, b: any) => {
+            const yearA = parseInt(a.anoLeitura, 10) || 0;
+            const yearB = parseInt(b.anoLeitura, 10) || 0;
+            if (yearA !== yearB) return yearB - yearA;
+            return getMonthNumber(b.mesReferencia) - getMonthNumber(a.mesReferencia);
+          });
+          const latestBill = sortedBills[0];
+          const latestMonthBills = sortedBills.filter(
+            (b: any) =>
+              b.anoLeitura === latestBill.anoLeitura &&
+              b.mesReferencia === latestBill.mesReferencia
+          );
+          item.saldoAcumuladoGD = latestMonthBills.reduce(
+            (sum: number, b: any) => sum + parseValue(b.saldoAcumuladoGD),
+            0
+          );
+        }
+      } else {
+        item.saldoAcumuladoGD = 0;
+      }
+
+      const monthKey = `${item.uc}_${selectedUsinaMonth}`;
+      const globalKey = `${item.uc}_all`;
+      if (selectedUsinaMonth !== "all" && customUsinaSaldoGD[monthKey] !== undefined) {
+        item.saldoAcumuladoGD = customUsinaSaldoGD[monthKey];
+      } else if (selectedUsinaMonth === "all") {
+        if (customUsinaSaldoGD[globalKey] !== undefined) {
+          item.saldoAcumuladoGD = customUsinaSaldoGD[globalKey];
+        } else if (item.saldoAcumuladoGD === 0) {
+          const ucCustomKeys = Object.keys(customUsinaSaldoGD).filter((k) =>
+            k.startsWith(`${item.uc}_`)
+          );
+          if (ucCustomKeys.length > 0) {
+            item.saldoAcumuladoGD =
+              customUsinaSaldoGD[ucCustomKeys[ucCustomKeys.length - 1]];
+          }
+        }
+      }
+
+      let availableMonthsList = ucMonthlyConsumoIndex.getMonthlyListForUc(
+        item.uc,
+        item._bills
+      );
+
+      if (targetMonthVal > 0) {
+        const filteredBeforeOrEqual = availableMonthsList.filter(
+          (m) => m.year > 0 && m.month > 0 && m.year * 100 + m.month <= targetMonthVal
+        );
+        if (filteredBeforeOrEqual.length > 0) {
+          availableMonthsList = filteredBeforeOrEqual;
+        }
+      }
+
+      const monthsToConsider = availableMonthsList.slice(0, 12);
+      const totalConsumo = monthsToConsider.reduce((sum, m) => sum + m.consumo, 0);
+      const numMesesDisponiveis = monthsToConsider.length;
+
+      item.consumoMedio12m =
+        numMesesDisponiveis >= 12
+          ? totalConsumo / 12
+          : numMesesDisponiveis > 0
+            ? totalConsumo / numMesesDisponiveis
+            : 0;
+      item.consumoMedioMonthsCount = numMesesDisponiveis;
+    });
+
+    const usinasArray = (Object.values(usinasDataObj) as any[]).sort((a, b) => {
+      if (a.classification !== b.classification)
+        return a.classification.localeCompare(b.classification);
+      return String(a.gerencia).localeCompare(String(b.gerencia));
+    });
+
+    const availableUsinaCities = Array.from(
+      new Set(usinasArray.map((u) => u.cidade))
+    )
+      .filter(Boolean)
+      .sort() as string[];
+
+    return { usinasArray, availableUsinaCities };
+  }, [
+    currentPage,
+    activeTab,
+    completedBills,
+    ucMonthlyConsumoIndex,
+    selectedUsinaMonth,
+    customUsinaSaldoGD,
+    ucsTrigger,
+    getLocin,
+    getGerencia,
+    getCidade,
+    formatMonth,
+    parseValue,
+  ]);
+
 
 
   // Dashboard is always accessible - Supabase RLS anon policy handles read security.
@@ -10488,8 +10559,6 @@ export default function App() {
         data={dashboardData}
         setCurrentPage={(p) => setCurrentPage(p as "visao_geral" | "sistema")}
         handleLogout={handleLogout}
-        hasApiKey={hasApiKey}
-        handleSelectKey={handleSelectKey}
       />
     );
   }
@@ -10497,10 +10566,12 @@ export default function App() {
   const navigationTabs = [
     { id: "faturas", label: "Gestão de Faturas", icon: FileText, desc: "Cadastro e importação de faturas" },
     { id: "multas", label: "Multas", icon: AlertTriangle, desc: "Auditoria de ultrapassagem e excedente" },
+    { id: "alarmes", label: "Alarmes", icon: Bell, desc: "Situações que geram perda financeira, detectadas na janela de 12 meses" },
     { id: "dashboard", label: "Dashboard Analítico", icon: LayoutDashboard, desc: "Gráficos executivos e indicadores" },
     { id: "analises", label: "Análises de Dados", icon: BarChart3, desc: "Matriz e exploração analítica" },
     { id: "monitoramento", label: "Monitoramento Demanda", icon: DollarSign, desc: "Otimização e ultrapassagens" },
     { id: "monitoramento_ajustes", label: "Ajuste de Demanda", icon: FileCheck, desc: "Histórico de solicitações contratuais" },
+    { id: "simulacao_modalidade", label: "Simulação Modalidade", icon: GitCompare, desc: "Estudo e simulação de migração entre tarifas Verde e Azul" },
     { id: "monitoramento_reativo", label: "Monitoramento Reativo", icon: Zap, desc: "Fator de potência e reativo excedente" },
     { id: "monitoramento_usinas", label: "Monitoramento Usinas", icon: Leaf, desc: "PPP e GDI fotovoltaica" },
     {
@@ -10511,6 +10582,7 @@ export default function App() {
       desc: "Localize UCs pelo endereço completo ou parcial, pergunte sobre multas, demanda, reativo, usinas ou faturas. Modo consulta.",
     },
     { id: "relatorio", label: "Relatório Financeiro", icon: FileSpreadsheet, desc: "Consolidado contábil e tributário" },
+    { id: "dotacao", label: "Dotação", icon: Calculator, desc: "Previsão orçamentária mensal de energia para 2027" },
   ];
 
   const currentTabObj = navigationTabs.find((t) => t.id === activeTab) || navigationTabs[0];
@@ -10670,173 +10742,24 @@ export default function App() {
           </div>
           {/* Modern Executive Action Toolbar (Displayed for activeTab === "faturas") */}
           {activeTab === "faturas" && (
-          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 space-y-4">
-            {/* Top Toolbar Row: Ingestion, Process & Strategy */}
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              
-              {/* Group 1: Adicionar & Importar Faturas */}
+          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 space-y-3">
+            {/* Row 1: Importação, Cadastros & Processamento */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 bg-slate-50 border border-slate-200/80 rounded-xl p-1">
-                  {/* Energisa Group */}
-                  <span className="text-[10px] font-black text-blue-800 bg-blue-100/80 px-2 py-1 rounded-lg uppercase tracking-wider">
-                    Energisa
-                  </span>
-                  <button
-                    onClick={() => fileInputEnergisaRef.current?.click()}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-sanesul-primary text-white hover:bg-sanesul-primary/90 transition-all rounded-lg text-xs font-bold shadow-xs active:scale-95"
-                    title="Adicionar arquivos de faturas Energisa (PDF)"
-                  >
-                    <Plus size={14} />
-                    <span>Faturas</span>
-                  </button>
-                  <button
-                    onClick={() => folderInputEnergisaRef.current?.click()}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 transition-all rounded-lg text-xs font-bold shadow-xs active:scale-95"
-                    title="Adicionar pasta completa de faturas Energisa"
-                  >
-                    <FolderPlus size={14} />
-                    <span>Pasta</span>
-                  </button>
-                </div>
+                <label className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white hover:bg-blue-700 transition-all rounded-xl text-xs font-bold cursor-pointer active:scale-95 shadow-xs shadow-blue-600/20">
+                  <FileSpreadsheet size={15} />
+                  <span>Importar Planilhas</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept=".xlsx, .xls, .csv"
+                    className="hidden"
+                    onChange={handleExcelImport}
+                  />
+                </label>
 
-                <div className="flex items-center gap-1 bg-slate-50 border border-slate-200/80 rounded-xl p-1">
-                  {/* Elektro Group */}
-                  <span className="text-[10px] font-black text-emerald-800 bg-emerald-100/80 px-2 py-1 rounded-lg uppercase tracking-wider">
-                    Elektro
-                  </span>
-                  <button
-                    onClick={() => fileInputElektroRef.current?.click()}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-sanesul-primary text-white hover:bg-sanesul-primary/90 transition-all rounded-lg text-xs font-bold shadow-xs active:scale-95"
-                    title="Adicionar arquivos de faturas Elektro (PDF)"
-                  >
-                    <Plus size={14} />
-                    <span>Faturas</span>
-                  </button>
-                  <button
-                    onClick={() => folderInputElektroRef.current?.click()}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 transition-all rounded-lg text-xs font-bold shadow-xs active:scale-95"
-                    title="Adicionar pasta completa de faturas Elektro"
-                  >
-                    <FolderPlus size={14} />
-                    <span>Pasta</span>
-                  </button>
-                </div>
+                <div className="hidden sm:block h-5 w-px bg-slate-200 mx-1" />
 
-                {/* Planilhas & Manual Group */}
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setIsNetworkSyncModalOpen(true)}
-                    className="flex items-center gap-1.5 px-3 py-2 bg-gradient-to-r from-blue-700 via-indigo-700 to-cyan-700 text-white hover:from-blue-800 hover:to-indigo-800 transition-all rounded-xl text-xs font-bold shadow-sm shadow-blue-500/25 active:scale-95"
-                    title={`Acessar pasta de rede e sincronizar planilhas: ${NETWORK_SHARE_PATH}`}
-                  >
-                    <Network size={15} className="text-cyan-200" />
-                    <span>DADOS EXTRAÍDOS (Rede)</span>
-                    <span className="hidden sm:inline-block px-1.5 py-0.5 bg-white/20 rounded text-[9px] font-black uppercase tracking-wider">
-                      \\10.100...
-                    </span>
-                  </button>
-
-                  <label className="flex items-center gap-1.5 px-3 py-2 bg-blue-50/80 border border-blue-200/80 text-blue-700 hover:bg-blue-100 transition-all rounded-xl text-xs font-bold cursor-pointer active:scale-95 shadow-xs">
-                    <FileSpreadsheet size={15} />
-                    <span>Importar Planilha</span>
-                    <input
-                      type="file"
-                      accept=".xlsx, .xls"
-                      className="hidden"
-                      onChange={handleExcelImport}
-                    />
-                  </label>
-                  <button
-                    onClick={downloadExcelTemplate}
-                    className="flex items-center gap-1.5 px-3 py-2 bg-emerald-50/80 border border-emerald-200/80 text-emerald-700 hover:bg-emerald-100 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
-                    title="Baixar modelo de planilha Excel para preenchimento"
-                  >
-                    <Download size={15} />
-                    <span>Baixar Modelo</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setEditingBill({
-                        id: crypto.randomUUID(),
-                        fileName: "Fatura Manual",
-                        status: "completed",
-                        cidade: "",
-                        endereco: "",
-                        tipo: "OPERACIONAL",
-                        concessionaria: "ENERGISA",
-                        mesReferencia: `${formatMonth((new Date().getMonth() + 1).toString().padStart(2, "0"))} / ${new Date().getFullYear()}`,
-                        anoLeitura: new Date().getFullYear().toString(),
-                      });
-                      setIsBillModalOpen(true);
-                    }}
-                    className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-200 hover:border-sanesul-primary/40 text-slate-700 hover:text-sanesul-primary transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
-                    title="Cadastrar fatura manualmente"
-                  >
-                    <Plus size={15} />
-                    <span>Nova Manual</span>
-                  </button>
-                  <button
-                    onClick={() => syncBillsToCloud()}
-                    disabled={isSyncingCloud || bills.length === 0}
-                    className="flex items-center gap-1.5 px-3 py-2 bg-indigo-50/80 border border-indigo-200/80 text-indigo-700 hover:bg-indigo-100 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-                    title="Gravar faturas atuais diretamente no Firebase Firestore"
-                  >
-                    {isSyncingCloud ? (
-                      <>
-                        <Loader2 size={15} className="animate-spin text-indigo-600" />
-                        <span>Salvando...</span>
-                      </>
-                    ) : (
-                      <>
-                        <CloudUpload size={15} />
-                        <span>Salvar no Firebase</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {/* Group 2: Processamento IA (Gemini) Highlight Button */}
-              {bills.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={startProcessing}
-                    disabled={isProcessing || !bills.some((b) => b.status === "pending")}
-                    className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold tracking-wide transition-all shadow-md active:scale-95 ${
-                      bills.some((b) => b.status === "pending") && !isProcessing
-                        ? "bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 text-white shadow-blue-500/25 hover:shadow-blue-500/40 hover:scale-[1.02] ring-2 ring-blue-400/30"
-                        : "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed shadow-none"
-                    }`}
-                  >
-                    {isProcessing ? (
-                      <>
-                        <Loader2 size={16} className="animate-spin text-white" />
-                        <span>Processando IA...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles size={16} className={bills.some((b) => b.status === "pending") ? "text-amber-300 animate-pulse" : ""} />
-                        <span>
-                          Processar Arquivos
-                          {bills.some((b) => b.status === "pending") && (
-                            <span className="ml-1.5 px-1.5 py-0.5 bg-white/20 rounded-md text-[10px] font-black">
-                              {bills.filter((b) => b.status === "pending").length}
-                            </span>
-                          )}
-                        </span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Bottom Toolbar Row: Filters, Cadastros, Export & Batch Operations */}
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
-              
-              {/* Left Subgroup: Cadastros & Gestão */}
-              <div className="flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => setIsGerenciasModalOpen(true)}
                   className="flex items-center gap-2 px-3.5 py-2 bg-slate-50 border border-slate-200/90 text-slate-700 hover:bg-slate-100 hover:text-sanesul-primary transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
@@ -10857,16 +10780,51 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Right Subgroup: Filtering, Export, Selection & Deletion */}
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Reference Filter */}
-                {bills.length > 0 && (
-                  <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/90 rounded-xl px-3 py-1.5 shadow-xs">
-                    <Filter size={14} className="text-sanesul-primary" />
+              {bills.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={startProcessing}
+                    disabled={isProcessing || !bills.some((b) => b.status === "pending")}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold tracking-wide transition-all active:scale-95 ${
+                      bills.some((b) => b.status === "pending") && !isProcessing
+                        ? "bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 text-white shadow-md shadow-blue-500/25 hover:shadow-blue-500/40 ring-2 ring-blue-400/30"
+                        : "bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed"
+                    }`}
+                  >
+                    {isProcessing ? (
+                      <>
+                        <Loader2 size={15} className="animate-spin text-white" />
+                        <span>Processando IA...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={15} className={bills.some((b) => b.status === "pending") ? "text-amber-300 animate-pulse" : ""} />
+                        <span>
+                          Processar Arquivos
+                          {bills.some((b) => b.status === "pending") && (
+                            <span className="ml-1.5 px-1.5 py-0.5 bg-white/20 rounded-md text-[10px] font-black">
+                              {bills.filter((b) => b.status === "pending").length}
+                            </span>
+                          )}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Row 2: Filtro de Referência, Exportação & Manutenção em Lote */}
+            {bills.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100">
+                {/* Left Subgroup: Filtro & Exportação */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/90 rounded-xl px-3.5 py-2 shadow-xs">
+                    <Filter size={14} className="text-sanesul-primary shrink-0" />
                     <select
                       value={filterReference}
                       onChange={(e) => setFilterReference(e.target.value)}
-                      className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer pr-2"
+                      className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer pr-1"
                     >
                       <option value="all">Todas as Referências</option>
                       {availableReferences.map((ref) => (
@@ -10876,30 +10834,42 @@ export default function App() {
                       ))}
                     </select>
                   </div>
-                )}
 
-                {/* Exportar CSV */}
-                {bills.some((b) => b.status === "completed") && (
-                  <button
-                    onClick={exportToCSV}
-                    className="flex items-center gap-2 px-4 py-2 bg-sanesul-secondary text-white hover:bg-sanesul-secondary/90 transition-all rounded-xl text-xs font-bold shadow-xs shadow-sanesul-secondary/20 active:scale-95"
-                    title={
-                      filterReference !== "all"
-                        ? `Exportar faturas do mês ${filterReference} para formato CSV`
-                        : "Exportar todas as faturas para formato CSV"
-                    }
-                  >
-                    <Download size={15} />
-                    <span>
-                      {filterReference !== "all"
-                        ? `Exportar CSV (${filterReference})`
-                        : "Exportar CSV"}
-                    </span>
-                  </button>
-                )}
+                  {bills.some((b) => b.status === "completed") && (
+                    <>
+                      <div className="hidden sm:block h-5 w-px bg-slate-200 mx-0.5" />
+                      {filterReference !== "all" && (
+                        <button
+                          onClick={() => exportToCSV(false)}
+                          className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-700 text-white hover:bg-slate-800 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
+                          title={`Exportar apenas as faturas do mês selecionado (${filterReference})`}
+                        >
+                          <Download size={14} />
+                          <span>Exportar Mês ({filterReference})</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => exportToCSV(true)}
+                        className="flex items-center gap-1.5 px-3.5 py-2 bg-sanesul-secondary text-white hover:bg-sanesul-secondary/90 transition-all rounded-xl text-xs font-bold shadow-xs shadow-sanesul-secondary/20 active:scale-95"
+                        title="Exportar todas as faturas de todos os meses para CSV"
+                      >
+                        <Download size={15} />
+                        <span>Exportar Todos os Meses (CSV)</span>
+                      </button>
+                      <button
+                        onClick={() => exportToExcel(true)}
+                        className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 text-white hover:bg-emerald-700 transition-all rounded-xl text-xs font-bold shadow-xs shadow-emerald-600/20 active:scale-95"
+                        title="Exportar todas as faturas de todos os meses para Excel (.xlsx)"
+                      >
+                        <FileSpreadsheet size={15} />
+                        <span>Exportar Todos os Meses (Excel)</span>
+                      </button>
+                    </>
+                  )}
+                </div>
 
-                {/* Selecionar Pendentes / Erros */}
-                {bills.length > 0 && (
+                {/* Right Subgroup: Seleção, Limpeza & Exclusão */}
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     onClick={() =>
                       setSelectedBills(
@@ -10908,66 +10878,58 @@ export default function App() {
                           .map((b) => b.id),
                       )
                     }
-                    className="flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 hover:border-slate-300 text-slate-600 hover:text-slate-900 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-white border border-slate-200 hover:border-slate-300 text-slate-600 hover:text-slate-900 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
                     title="Selecionar faturas com erro ou aguardando processamento"
                   >
                     <CheckSquare size={15} />
                     <span>Selecionar Pendentes/Erro</span>
                   </button>
-                )}
 
-                {/* Resetar Travados (Condicional) */}
-                {bills.some((b) => b.status === "processing") && (
-                  <button
-                    onClick={resetStuckProcesses}
-                    className="flex items-center gap-2 px-3.5 py-2 bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-100 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
-                    title="Reseta faturas que ficaram presas no status 'Processando'"
-                  >
-                    <RotateCcw size={15} />
-                    <span>Resetar Travados</span>
-                  </button>
-                )}
+                  {bills.some((b) => b.status === "processing") && (
+                    <button
+                      onClick={resetStuckProcesses}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-100 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
+                      title="Reseta faturas que ficaram presas no status 'Processando'"
+                    >
+                      <RotateCcw size={15} />
+                      <span>Resetar Travados</span>
+                    </button>
+                  )}
 
-                {/* Limpar Duplicatas */}
-                {bills.length > 0 && (
                   <button
                     onClick={removeDuplicates}
-                    className="flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
                     title="Procurar e excluir faturas duplicadas (mesma UC e Mês)"
                   >
                     <Layers size={15} />
                     <span>Limpar Duplicatas</span>
                   </button>
-                )}
 
-                {/* Excluir Mês Filtrado */}
-                {bills.length > 0 && filterReference !== "all" && (
-                  <button
-                    onClick={() => removeMonthBills(filterReference)}
-                    className="flex items-center gap-2 px-3.5 py-2 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 hover:border-red-300 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
-                    title={`Excluir todas as faturas do mês ${filterReference}`}
-                  >
-                    <CalendarX2 size={15} />
-                    <span>Excluir Mês ({filterReference})</span>
-                  </button>
-                )}
+                  {filterReference !== "all" && (
+                    <button
+                      onClick={() => removeMonthBills(filterReference)}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 hover:border-red-300 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
+                      title={`Excluir todas as faturas do mês ${filterReference}`}
+                    >
+                      <CalendarX2 size={15} />
+                      <span>Excluir Mês ({filterReference})</span>
+                    </button>
+                  )}
 
-                {/* Excluir por Lista de UCs */}
-                {bills.length > 0 && (
                   <button
                     onClick={() => {
                       setDeleteUcListInput("");
                       setIsDeleteByListModalOpen(true);
                     }}
-                    className="flex items-center gap-2 px-3.5 py-2 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 hover:border-red-300 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
+                    className="flex items-center gap-1.5 px-3.5 py-2 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 hover:border-red-300 transition-all rounded-xl text-xs font-bold shadow-xs active:scale-95"
                     title="Excluir faturas colando uma lista de UCs"
                   >
                     <ListX size={15} />
                     <span>Excluir p/ Lista</span>
                   </button>
-                )}
+                </div>
               </div>
-            </div>
+            )}
 
             {/* Hidden native file inputs (Required for file picker triggers) */}
             <input
@@ -11321,7 +11283,6 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-sanesul-primary/5">
-                      <AnimatePresence initial={false}>
                         {(() => {
                           const paginatedSortedBills = sortedBills.slice(
                             0,
@@ -11330,11 +11291,8 @@ export default function App() {
                           return (
                             <>
                               {paginatedSortedBills.map((bill) => (
-                                <motion.tr
+                                <tr
                                   key={bill.id}
-                                  initial={{ opacity: 0, y: 10 }}
-                                  animate={{ opacity: 1, y: 0 }}
-                                  exit={{ opacity: 0, x: -20 }}
                                   className={`hover:bg-sanesul-primary/5 transition-colors group ${selectedBills.includes(bill.id) ? "bg-sanesul-primary/5" : ""}`}
                                 >
                                   <td className="px-4 py-3">
@@ -11555,7 +11513,7 @@ export default function App() {
                                       </button>
                                     </div>
                                   </td>
-                                </motion.tr>
+                                </tr>
                               ))}
                               {sortedBills.length > 100 && (
                                 <tr>
@@ -11572,7 +11530,6 @@ export default function App() {
                             </>
                           );
                         })()}
-                      </AnimatePresence>
                     </tbody>
                   </table>
                 </div>
@@ -11985,6 +11942,15 @@ export default function App() {
               </div>
             </div>
           </div>
+        ) : activeTab === "alarmes" ? (
+          <AlarmesPerdaFinanceira
+            bills={bills}
+            getCidade={getCidade}
+            getGerencia={getGerencia}
+            getLocin={getLocin}
+            formatMonth={formatMonth}
+            parseValue={parseValue}
+          />
         ) : activeTab === "dashboard" ? (
           <div className="flex flex-col md:flex-row gap-8">
             {/* Dashboard Sidebar Navigation */}
@@ -14348,6 +14314,14 @@ export default function App() {
                       <Download size={16} />
                       Exportar Sem Alteração
                     </button>
+                    <button
+                      onClick={() => setActiveTab("simulacao_modalidade")}
+                      className="flex items-center gap-2 px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold uppercase tracking-widest transition-all shadow-lg shadow-blue-600/20"
+                      title="Abrir simulador de viabilidade entre tarifas Verde e Azul"
+                    >
+                      <GitCompare size={16} />
+                      Simulação Verde x Azul
+                    </button>
                   </>
                 )}
                 
@@ -15499,6 +15473,15 @@ export default function App() {
               </div>
             )}
           </div>
+        ) : activeTab === "simulacao_modalidade" ? (
+          <SimulacaoModalidadeTarifaria
+            bills={bills}
+            ucMappings={ucMappings}
+            getCidade={getCidade}
+            getGerencia={getGerencia}
+            getLocin={getLocin}
+            getEndereco={getEndereco}
+          />
         ) : activeTab === "monitoramento_reativo" ? (
           <div className="py-12 space-y-12">
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
@@ -16006,342 +15989,275 @@ export default function App() {
         ) : activeTab === "monitoramento_usinas" ? (
           <div className="py-12 space-y-12">
             {(() => {
-              // Trigger reactive re-evaluations when classification overrides happen
-              const _trigger = ucsTrigger; 
-              
-              const injectedBills = bills.filter((b) => {
-                if (b.status !== "completed") return false;
-                const monthYear = `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}`;
-                if (
-                  selectedUsinaMonth !== "all" &&
-                  monthYear !== selectedUsinaMonth
-                ) return false;
-                const injOuc = parseValue(b.energiaAtvInjetadaGDIOUC);
-                const injMuc = parseValue(b.energiaAtvInjetadaGDIMUC);
-                const saldoGd = parseValue(b.saldoAcumuladoGD);
-                return injOuc > 0 || injMuc > 0 || saldoGd > 0 || isUcPPP(String(b.uc), monthYear) || UCS_USINA.has(String(b.uc));
-              });
+              const { usinasArray, availableUsinaCities } = usinasMonitoramentoData;
 
-              const usinasDataObj = injectedBills.reduce((acc, bill) => {
-                 const uc = String(bill.uc);
-                 if (!acc[uc]) {
-                     const classification = isUcPPP(uc, `${formatMonth(bill.mesReferencia)} / ${bill.anoLeitura}`) ? "PPP" : (UCS_USINA.has(uc) ? "SANESUL" : "OUTRO");
-                     acc[uc] = {
-                        uc,
-                        locin: getLocin(uc),
-                        gerencia: getGerencia(uc),
-                        cidade: getCidade(uc, bill.cidade),
-                        classification,
-                        totalInjetadaOuc: 0,
-                        totalValorOuc: 0,
-                        totalInjetadaMuc: 0,
-                        totalValorMuc: 0,
-                        saldoAcumuladoGD: 0,
-                        billsCount: 0,
-                        _bills: []
-                     };
-                 }
-                 acc[uc].totalInjetadaOuc += parseValue(bill.energiaAtvInjetadaGDIOUC);
-                 acc[uc].totalValorOuc += parseValue(bill.valorEnergiaAtvInjetadaGDIOUC);
-                 acc[uc].totalInjetadaMuc += parseValue(bill.energiaAtvInjetadaGDIMUC);
-                 acc[uc].totalValorMuc += parseValue(bill.valorEnergiaAtvInjetadaGDIMUC);
-                 acc[uc]._bills.push(bill);
-                 acc[uc].billsCount += 1;
-                 return acc;
-              }, {} as Record<string, any>);
+              const normalizedUcSearch = usinaUcSearch.trim().toLowerCase();
 
-              // Garante que todas as UCs PPP e Usinas (da lista mensal ou global) apareçam na tabela,
-              // mesmo se não houver fatura cadastrada para o mês ou a energia injetada for 0
-              let expectedPPPs: string[] = [];
-              let hasMonthlyOverride = false;
-              if (selectedUsinaMonth !== "all" && typeof window !== "undefined") {
-                 try {
-                     const overridesStr = localStorage.getItem("PPP_UCS_MONTHLY_OVERRIDE");
-                     if (overridesStr) {
-                         const overrides = JSON.parse(overridesStr);
-                         if (Array.isArray(overrides[selectedUsinaMonth])) {
-                             expectedPPPs = overrides[selectedUsinaMonth];
-                             hasMonthlyOverride = true;
-                         }
-                     }
-                 } catch(e) {}
-              }
-              if (!hasMonthlyOverride) {
-                 expectedPPPs = Array.from(UCS_PPP);
-              }
-              
-              const expectedUsinas = Array.from(UCS_USINA);
-              
-              [...expectedPPPs.map(uc => ({uc, type: "PPP"})), ...expectedUsinas.map(uc => ({uc, type: "SANESUL"}))].forEach(({uc, type}) => {
-                  if (!usinasDataObj[uc]) {
-                      usinasDataObj[uc] = {
-                        uc,
-                        locin: getLocin(uc),
-                        gerencia: getGerencia(uc),
-                        cidade: getCidade(uc),
-                        classification: type,
-                        totalInjetadaOuc: 0,
-                        totalValorOuc: 0,
-                        totalInjetadaMuc: 0,
-                        totalValorMuc: 0,
-                        saldoAcumuladoGD: 0,
-                        billsCount: 0,
-                        _bills: []
-                      };
-                  }
-              });
-
-              Object.values(usinasDataObj).forEach((item: any) => {
-                if (item._bills && item._bills.length > 0) {
-                  if (selectedUsinaMonth !== "all") {
-                    item.saldoAcumuladoGD = item._bills.reduce((sum: number, b: any) => sum + parseValue(b.saldoAcumuladoGD), 0);
-                  } else {
-                    const sortedBills = [...item._bills].sort((a: any, b: any) => {
-                      const yearA = parseInt(a.anoLeitura, 10) || 0;
-                      const yearB = parseInt(b.anoLeitura, 10) || 0;
-                      if (yearA !== yearB) return yearB - yearA;
-                      return getMonthNumber(b.mesReferencia) - getMonthNumber(a.mesReferencia);
-                    });
-                    const latestBill = sortedBills[0];
-                    const latestMonthBills = sortedBills.filter(
-                      (b: any) => b.anoLeitura === latestBill.anoLeitura && b.mesReferencia === latestBill.mesReferencia
-                    );
-                    item.saldoAcumuladoGD = latestMonthBills.reduce((sum: number, b: any) => sum + parseValue(b.saldoAcumuladoGD), 0);
-                  }
-                } else {
-                  item.saldoAcumuladoGD = 0;
+              const filteredUsinasArray = usinasArray.filter((u) => {
+                if (selectedUsinaCity !== "all" && u.cidade !== selectedUsinaCity) {
+                  return false;
                 }
+                if (normalizedUcSearch) {
+                  const ucStr = String(u.uc || "").toLowerCase();
+                  const locinStr = String(u.locin || "").toLowerCase();
+                  if (!ucStr.includes(normalizedUcSearch) && !locinStr.includes(normalizedUcSearch)) {
+                    return false;
+                  }
+                }
+                return true;
+              });
 
-                // Complementa ou sobrepõe com valor gravado manualmente no app para a usina
-                const monthKey = `${item.uc}_${selectedUsinaMonth}`;
-                const globalKey = `${item.uc}_all`;
-                if (selectedUsinaMonth !== "all" && customUsinaSaldoGD[monthKey] !== undefined) {
-                  item.saldoAcumuladoGD = customUsinaSaldoGD[monthKey];
-                } else if (selectedUsinaMonth === "all") {
-                  if (customUsinaSaldoGD[globalKey] !== undefined) {
-                    item.saldoAcumuladoGD = customUsinaSaldoGD[globalKey];
-                  } else if (item.saldoAcumuladoGD === 0) {
-                    const ucCustomKeys = Object.keys(customUsinaSaldoGD).filter(k => k.startsWith(`${item.uc}_`));
-                    if (ucCustomKeys.length > 0) {
-                      item.saldoAcumuladoGD = customUsinaSaldoGD[ucCustomKeys[ucCustomKeys.length - 1]];
+              const pppArray = filteredUsinasArray.filter((u) => u.classification === "PPP");
+              const sanesulArray = filteredUsinasArray.filter((u) => u.classification !== "PPP");
+
+              const handleExportUsinas = (mode: "all" | "selected", specificMonth?: string) => {
+                setIsUsinaExportMenuOpen(false);
+                const targetMonth = mode === "all" ? "all" : (specificMonth || selectedUsinaMonth);
+
+                const matchingBills = completedBills.filter((b) => {
+                  const uc = String(b.uc || "").trim();
+                  const monthName = formatMonth(b.mesReferencia) || String(b.mesReferencia || "").trim();
+                  const yearStr = String(b.anoLeitura || "").trim();
+                  const monthYear = `${monthName} / ${yearStr}`;
+
+                  if (targetMonth !== "all" && monthYear !== targetMonth) {
+                    return false;
+                  }
+
+                  const injOuc = parseValue(b.energiaAtvInjetadaGDIOUC);
+                  const injMuc = parseValue(b.energiaAtvInjetadaGDIMUC);
+                  const saldoGd = parseValue(b.saldoAcumuladoGD);
+                  const isMonitored =
+                    injOuc > 0 ||
+                    injMuc > 0 ||
+                    saldoGd > 0 ||
+                    isUcPPP(uc, monthYear) ||
+                    UCS_USINA.has(uc);
+
+                  if (!isMonitored) return false;
+
+                  const cidade = getCidade(uc, b.cidade);
+                  if (selectedUsinaCity !== "all" && cidade !== selectedUsinaCity) {
+                    return false;
+                  }
+
+                  if (normalizedUcSearch) {
+                    const ucStr = uc.toLowerCase();
+                    const locinStr = String(b.locin || getLocin(uc) || "").toLowerCase();
+                    if (!ucStr.includes(normalizedUcSearch) && !locinStr.includes(normalizedUcSearch)) {
+                      return false;
                     }
                   }
-                }
 
-                // Helper para casar UCs com segurança (formatadas, sem pontuação, migradas ou código antigo)
-                const isMatchingBillUc = (bUc: any, targetUc: any): boolean => {
-                  if (!bUc || !targetUc) return false;
-                  const sB = String(bUc).trim();
-                  const sT = String(targetUc).trim();
-                  if (sB === sT) return true;
-
-                  const dB = sB.replace(/\D/g, "");
-                  const dT = sT.replace(/\D/g, "");
-                  if (dB && dT && dB === dT) return true;
-
-                  const cleanB = sB.replace(/[\.\-\/\s]/g, "");
-                  const cleanT = sT.replace(/[\.\-\/\s]/g, "");
-                  if (cleanB === cleanT) return true;
-
-                  const migB = UC_MIGRATION_MAP[sB] || UC_MIGRATION_MAP[cleanB] || (dB ? UC_MIGRATION_MAP[dB] : "") || sB;
-                  const migT = UC_MIGRATION_MAP[sT] || UC_MIGRATION_MAP[cleanT] || (dT ? UC_MIGRATION_MAP[dT] : "") || sT;
-                  if (migB === migT) return true;
-
-                  const dMigB = String(migB).replace(/\D/g, "");
-                  const dMigT = String(migT).replace(/\D/g, "");
-                  if (dMigB && dMigT && dMigB === dMigT) return true;
-
-                  // Verificação reversa no UC_MIGRATION_MAP
-                  for (const [oldUc, newUc] of Object.entries(UC_MIGRATION_MAP)) {
-                    const oClean = oldUc.replace(/\D/g, "");
-                    const nClean = newUc.replace(/\D/g, "");
-                    const matchB = sB === oldUc || cleanB === oClean || dB === oClean || sB === newUc || cleanB === nClean || dB === nClean;
-                    const matchT = sT === oldUc || cleanT === oClean || dT === oClean || sT === newUc || cleanT === nClean || dT === nClean;
-                    if (matchB && matchT) return true;
-                  }
-
-                  if (dB && dT && (dB.includes(dT) || dT.includes(dB)) && Math.min(dB.length, dT.length) >= 4) {
-                    return true;
-                  }
-
-                  return false;
-                };
-
-                // Coleta todas as faturas desta UC (as que já estavam em item._bills + todas do estado global bills)
-                const candidateBills = [
-                  ...(item._bills || []),
-                  ...bills.filter((b) => b && isMatchingBillUc(b.uc, item.uc)),
-                ];
-
-                // Deduplica faturas por ID ou chave única
-                const uniqueBillsMap = new Map<string, any>();
-                candidateBills.forEach((b) => {
-                  const id = b.id || `${b.uc}_${b.mesReferencia}_${b.anoLeitura}_${b.fileName || ""}`;
-                  if (!uniqueBillsMap.has(id)) {
-                    uniqueBillsMap.set(id, b);
-                  }
+                  return true;
                 });
-                const ucBills = Array.from(uniqueBillsMap.values());
 
-                const getBillConsumo = (b: any): number => {
-                  if (!b) return 0;
-                  const ponta = parseValue(b.consumoKwhPonta ?? b.consumo_kwh_ponta);
-                  const foraPonta = parseValue(b.consumoKwhForaPonta ?? b.consumo_kwh_fora_ponta);
-                  const inter = parseValue(b.consumoKwhIntermediaria ?? b.consumo_kwh_intermediaria);
-                  const grupoB = parseValue(
-                    b.consumoKwhGrupoB ?? 
-                    b.consumo_kwh_grupo_b ?? 
-                    b.consumoGrupoB ?? 
-                    b.consumo_grupo_b
+                const getUsinaClassification = (uc: string, monthYear: string) =>
+                  isUcPPP(uc, monthYear) ? "PPP" : UCS_USINA.has(uc) ? "SANESUL" : "OUTRO";
+
+                const sortedBills = [...matchingBills].sort((a, b) => {
+                  const yA = parseInt(String(a.anoLeitura || "0"), 10) || 0;
+                  const yB = parseInt(String(b.anoLeitura || "0"), 10) || 0;
+                  if (yA !== yB) return yA - yB;
+                  const mA = getMonthNumber(formatMonth(a.mesReferencia));
+                  const mB = getMonthNumber(formatMonth(b.mesReferencia));
+                  if (mA !== mB) return mA - mB;
+                  const myA = `${formatMonth(a.mesReferencia)} / ${a.anoLeitura}`;
+                  const myB = `${formatMonth(b.mesReferencia)} / ${b.anoLeitura}`;
+                  const cA = getUsinaClassification(String(a.uc || "").trim(), myA);
+                  const cB = getUsinaClassification(String(b.uc || "").trim(), myB);
+                  if (cA !== cB) return cA.localeCompare(cB);
+                  const gA = String(a.gerencia || getGerencia(String(a.uc || "")) || "");
+                  const gB = String(b.gerencia || getGerencia(String(b.uc || "")) || "");
+                  if (gA !== gB) return gA.localeCompare(gB);
+                  return String(a.uc || "").localeCompare(String(b.uc || ""));
+                });
+
+                const exportData = sortedBills.map((b) => {
+                  const uc = String(b.uc || "").trim();
+                  const monthName = formatMonth(b.mesReferencia) || String(b.mesReferencia || "").trim();
+                  const yearStr = String(b.anoLeitura || "").trim();
+                  const monthYear = `${monthName} / ${yearStr}`;
+                  const classification = getUsinaClassification(uc, monthYear);
+
+                  const customSaldoKey = `${uc}_${monthYear}`;
+                  const saldoGdVal =
+                    customUsinaSaldoGD[customSaldoKey] !== undefined
+                      ? customUsinaSaldoGD[customSaldoKey]
+                      : parseValue(b.saldoAcumuladoGD);
+
+                  const consumoGrupoB = parseValue(
+                    b.consumoKwhGrupoB ||
+                      b.consumoGrupoB ||
+                      (String(b.tipo || "").toUpperCase() === "B" ||
+                      String(b.subgrupo || "").toUpperCase().startsWith("B") ||
+                      (!parseValue(b.consumoKwhPonta) && !parseValue(b.consumoKwhForaPonta))
+                        ? b.consumoKwh
+                        : "")
                   );
-                  const totalPostos = ponta + foraPonta + inter + grupoB;
-                  if (totalPostos > 0) return totalPostos;
 
-                  const cKwh = parseValue(b.consumoKwh ?? b.consumo_kwh ?? b.consumoTotal ?? b.consumo_total);
-                  if (cKwh > 0) return cKwh;
+                  return {
+                    "UC": uc,
+                    "Gerência": b.gerencia || getGerencia(uc) || "",
+                    "LOCINS": b.locin || getLocin(uc) || "",
+                    "Classificação": classification,
+                    "Cidade": getCidade(uc, b.cidade) || "",
+                    "Endereço": b.endereco || getEndereco(uc) || "",
+                    "Tipo": b.tipo || "",
+                    "Mercado": b.mercado || (UCS_LIVRE_MERCADO_LIVRE.has(uc) ? "LIVRE" : "CATIVO"),
+                    "Concessionária": b.concessionaria || "",
+                    "Mês Referência": monthName,
+                    "Ano Leitura": yearStr,
+                    "Vencimento": b.dataVencimento || "",
+                    "Nota Fiscal": b.numeroNotaFiscal || "",
+                    "Modalidade Tarifária": b.modalidadeTarifaria || "",
+                    "Subgrupo": b.subgrupo || "",
+                    "Valor Total (R$)": parseValue(b.valorTotal),
+                    "Consumo em kWh (Grupo B)": consumoGrupoB,
+                    "GDI oUC (kWh)": parseValue(b.energiaAtvInjetadaGDIOUC),
+                    "Valor GDI oUC (R$)": parseValue(b.valorEnergiaAtvInjetadaGDIOUC),
+                    "GDI mUC (kWh)": parseValue(b.energiaAtvInjetadaGDIMUC),
+                    "Valor GDI mUC (R$)": parseValue(b.valorEnergiaAtvInjetadaGDIMUC),
+                    "Saldo Acumulado GD": saldoGdVal,
+                    "CIP (R$)": parseValue(b.cip),
+                    "PIS (R$)": parseValue(b.pis),
+                    "COFINS (R$)": parseValue(b.cofins),
+                    "ICMS (R$)": parseValue(b.icms),
+                  };
+                });
 
-                  const cComp = parseValue(b.energiaCompensadaKwh ?? b.energia_compensada_kwh);
-                  if (cComp > 0) return cComp;
+                if (targetMonth !== "all") {
+                  const presentUcs = new Set(sortedBills.map((b) => String(b.uc || "").trim()));
+                  const [selMonthName = "", selYearStr = ""] = targetMonth.split("/").map((s) => s.trim());
 
-                  return 0;
-                };
-
-                const extractYearAndMonth = (b: any) => {
-                  let year = parseInt(String(b.anoLeitura || b.ano_leitura || ""), 10) || 0;
-                  let month = getMonthNumber(b.mesReferencia || b.mes_referencia);
-
-                  const refStr = String(b.mesReferencia || b.mes_referencia || "").trim();
-                  if (year === 0 && refStr) {
-                    const match = refStr.match(/(20\d\d)/);
-                    if (match) year = parseInt(match[1], 10);
+                  let expectedPPPs: string[] = [];
+                  let hasMonthlyOverride = false;
+                  if (typeof window !== "undefined") {
+                    const overrides = getPppMonthlyOverrides();
+                    if (Array.isArray(overrides[targetMonth])) {
+                      expectedPPPs = overrides[targetMonth];
+                      hasMonthlyOverride = true;
+                    }
                   }
-                  if (month === 0 && refStr) {
-                    const slashParts = refStr.split(/[\/\-\.]/);
-                    if (slashParts.length >= 2) {
-                      const p0 = parseInt(slashParts[0], 10);
-                      const p1 = parseInt(slashParts[1], 10);
-                      if (p0 >= 1 && p0 <= 12) {
-                        month = p0;
-                        if (year === 0 && p1 >= 2000) year = p1;
-                      } else if (p1 >= 1 && p1 <= 12) {
-                        month = p1;
-                        if (year === 0 && p0 >= 2000) year = p0;
+                  if (!hasMonthlyOverride) {
+                    expectedPPPs = Array.from(UCS_PPP);
+                  }
+                  const expectedUsinas = Array.from(UCS_USINA);
+
+                  const seenMissing = new Set<string>();
+                  [
+                    ...expectedPPPs.map((uc) => ({ uc: String(uc).trim(), classification: "PPP" })),
+                    ...expectedUsinas.map((uc) => ({ uc: String(uc).trim(), classification: "SANESUL" })),
+                  ].forEach(({ uc, classification }) => {
+                    if (!uc || presentUcs.has(uc) || seenMissing.has(uc)) return;
+                    const cidade = getCidade(uc);
+                    if (selectedUsinaCity !== "all" && cidade !== selectedUsinaCity) return;
+                    if (normalizedUcSearch) {
+                      const locinStr = String(getLocin(uc) || "").toLowerCase();
+                      if (!uc.toLowerCase().includes(normalizedUcSearch) && !locinStr.includes(normalizedUcSearch)) {
+                        return;
                       }
                     }
-                  }
+                    seenMissing.add(uc);
 
-                  const vencStr = String(b.dataVencimento || b.data_vencimento || "").trim();
-                  if ((month === 0 || year === 0) && vencStr) {
-                    const parts = vencStr.split(/[\/\-\.]/);
-                    if (parts.length >= 2) {
-                      if (month === 0) month = parseInt(parts[1], 10) || 0;
-                      if (year === 0 && parts[2]) year = parseInt(parts[2], 10) || 0;
+                    const customSaldoKey = `${uc}_${targetMonth}`;
+                    const saldoGdVal =
+                      customUsinaSaldoGD[customSaldoKey] !== undefined
+                        ? customUsinaSaldoGD[customSaldoKey]
+                        : 0;
+
+                    exportData.push({
+                      "UC": uc,
+                      "Gerência": getGerencia(uc) || "",
+                      "LOCINS": getLocin(uc) || "",
+                      "Classificação": classification,
+                      "Cidade": cidade || "",
+                      "Endereço": getEndereco(uc) || "",
+                      "Tipo": "",
+                      "Mercado": UCS_LIVRE_MERCADO_LIVRE.has(uc) ? "LIVRE" : "CATIVO",
+                      "Concessionária": "",
+                      "Mês Referência": selMonthName,
+                      "Ano Leitura": selYearStr,
+                      "Vencimento": "",
+                      "Nota Fiscal": "",
+                      "Modalidade Tarifária": "",
+                      "Subgrupo": "",
+                      "Valor Total (R$)": 0,
+                      "Consumo em kWh (Grupo B)": 0,
+                      "GDI oUC (kWh)": 0,
+                      "Valor GDI oUC (R$)": 0,
+                      "GDI mUC (kWh)": 0,
+                      "Valor GDI mUC (R$)": 0,
+                      "Saldo Acumulado GD": saldoGdVal,
+                      "CIP (R$)": 0,
+                      "PIS (R$)": 0,
+                      "COFINS (R$)": 0,
+                      "ICMS (R$)": 0,
+                    });
+                  });
+
+                  exportData.sort((a, b) => {
+                    if (a["Classificação"] !== b["Classificação"]) {
+                      return a["Classificação"].localeCompare(b["Classificação"]);
                     }
-                  }
-
-                  return { year, month };
-                };
-
-                // Agrupa faturas por mês/ano disponível
-                const monthlyConsumoMap: Record<string, { year: number; month: number; consumo: number; label: string }> = {};
-                ucBills.forEach((b, idx) => {
-                  const consumo = getBillConsumo(b);
-                  const { year, month } = extractYearAndMonth(b);
-
-                  const key = (month > 0 && year > 0)
-                    ? `${year}-${String(month).padStart(2, "0")}`
-                    : (b.mesReferencia ? String(b.mesReferencia).trim() : `mes_${idx}`);
-
-                  if (!monthlyConsumoMap[key]) {
-                    monthlyConsumoMap[key] = {
-                      year,
-                      month,
-                      consumo: 0,
-                      label: key,
-                    };
-                  }
-                  monthlyConsumoMap[key].consumo += consumo;
-                });
-
-                let availableMonthsList = Object.values(monthlyConsumoMap);
-
-                // Se houver mês selecionado na tela de Monitoramento Usinas
-                if (selectedUsinaMonth !== "all") {
-                  const [selMonthName, selYearStr] = selectedUsinaMonth.split("/").map((s) => s.trim());
-                  const selYear = parseInt(selYearStr, 10) || 0;
-                  const selMonth = getMonthNumber(selMonthName);
-                  if (selYear > 0 && selMonth > 0) {
-                    const targetVal = selYear * 100 + selMonth;
-                    const filteredBeforeOrEqual = availableMonthsList.filter(
-                      (m) => m.year > 0 && m.month > 0 && (m.year * 100 + m.month) <= targetVal
-                    );
-                    if (filteredBeforeOrEqual.length > 0) {
-                      availableMonthsList = filteredBeforeOrEqual;
+                    if (a["Gerência"] !== b["Gerência"]) {
+                      return String(a["Gerência"]).localeCompare(String(b["Gerência"]));
                     }
-                  }
+                    return String(a["UC"]).localeCompare(String(b["UC"]));
+                  });
                 }
 
-                // Ordena os meses disponíveis do mais recente para o mais antigo
-                availableMonthsList.sort((a, b) => {
-                  if (a.year !== b.year) return b.year - a.year;
-                  if (a.month !== b.month) return b.month - a.month;
-                  return b.label.localeCompare(a.label);
-                });
-
-                // Pega até os últimos 12 meses disponíveis
-                const monthsToConsider = availableMonthsList.slice(0, 12);
-                const totalConsumo = monthsToConsider.reduce((sum, m) => sum + m.consumo, 0);
-
-                // "valor total do consumo dividido por 12. caso haja uma uc que não tenha os 12 meses de consumo divida a soma pelo numero de meses disponivies. ou seja o consumo medio sempre será o valor das somas dos meses disponiveis dividido pelo nuemro de meses disponiveis."
-                const numMesesDisponiveis = monthsToConsider.length;
-                let consumoMedio = 0;
-                if (numMesesDisponiveis >= 12) {
-                  consumoMedio = totalConsumo / 12;
-                } else if (numMesesDisponiveis > 0) {
-                  consumoMedio = totalConsumo / numMesesDisponiveis;
-                } else {
-                  consumoMedio = 0;
-                }
-
-                item.consumoMedio12m = consumoMedio;
-                item.consumoMedioMonthsCount = numMesesDisponiveis;
-              });
-
-              const usinasArray = (Object.values(usinasDataObj) as any[]).sort((a,b) => {
-                  if (a.classification !== b.classification) return a.classification.localeCompare(b.classification);
-                  return String(a.gerencia).localeCompare(String(b.gerencia));
-              });
-
-              const availableUsinaCities = Array.from(new Set(usinasArray.map(u => u.cidade))).filter(Boolean).sort();
-
-              const filteredUsinasArray = selectedUsinaCity === "all" ? usinasArray : usinasArray.filter(u => u.cidade === selectedUsinaCity);
-
-              const pppArray = filteredUsinasArray.filter(u => u.classification === "PPP");
-              const sanesulArray = filteredUsinasArray.filter(u => u.classification !== "PPP");
-
-              const handleExportUsinas = () => {
-                if (filteredUsinasArray.length === 0) {
-                  showAlert("Aviso", "Nenhum dado para exportar.");
+                if (exportData.length === 0) {
+                  showAlert(
+                    "Aviso",
+                    targetMonth !== "all"
+                      ? `Nenhum dado para exportar no mês selecionado (${targetMonth}).`
+                      : "Nenhum dado para exportar."
+                  );
                   return;
                 }
-                const exportData = filteredUsinasArray.map((u) => ({
-                  "UC": u.uc,
-                  "LOCIN": u.locin,
-                  "Gerência": u.gerencia,
-                  "Cidade": u.cidade,
-                  "Classificação": u.classification,
-                  "Consumo Médio (kWh)": Math.round(u.consumoMedio12m || 0),
-                  "Injetada OUC (kWh)": u.totalInjetadaOuc,
-                  "Valor Injetada OUC (R$)": u.totalValorOuc,
-                  "Injetada MUC (kWh)": u.totalInjetadaMuc,
-                  "Valor Injetada MUC (R$)": u.totalValorMuc,
-                  "Saldo Acumulado GD (kWh)": u.saldoAcumuladoGD || 0,
-                  "Quantidade Faturas": u.billsCount,
-                }));
-                const ws = XLSX.utils.json_to_sheet(exportData);
+
                 const wb = XLSX.utils.book_new();
-                XLSX.utils.book_append_sheet(wb, ws, "Usinas");
-                XLSX.writeFile(wb, `monitoramento_usinas_${selectedUsinaMonth.replace("/", "_")}.xlsx`);
+                const wsMonitoramento = XLSX.utils.json_to_sheet(exportData);
+                wsMonitoramento["!cols"] = [
+                  { wch: 16 }, // UC
+                  { wch: 24 }, // Gerência
+                  { wch: 30 }, // LOCINS
+                  { wch: 16 }, // Classificação
+                  { wch: 22 }, // Cidade
+                  { wch: 36 }, // Endereço
+                  { wch: 16 }, // Tipo
+                  { wch: 14 }, // Mercado
+                  { wch: 18 }, // Concessionária
+                  { wch: 16 }, // Mês Referência
+                  { wch: 12 }, // Ano Leitura
+                  { wch: 14 }, // Vencimento
+                  { wch: 18 }, // Nota Fiscal
+                  { wch: 22 }, // Modalidade Tarifária
+                  { wch: 12 }, // Subgrupo
+                  { wch: 18 }, // Valor Total (R$)
+                  { wch: 24 }, // Consumo em kWh (Grupo B)
+                  { wch: 16 }, // GDI oUC (kWh)
+                  { wch: 20 }, // Valor GDI oUC (R$)
+                  { wch: 16 }, // GDI mUC (kWh)
+                  { wch: 20 }, // Valor GDI mUC (R$)
+                  { wch: 20 }, // Saldo Acumulado GD
+                  { wch: 14 }, // CIP (R$)
+                  { wch: 14 }, // PIS (R$)
+                  { wch: 14 }, // COFINS (R$)
+                  { wch: 14 }, // ICMS (R$)
+                ];
+
+                XLSX.utils.book_append_sheet(wb, wsMonitoramento, "Monitoramento Usinas");
+
+                const safeMonthSuffix =
+                  targetMonth !== "all"
+                    ? targetMonth.replace(/\s*\/\s*/g, "_")
+                    : "todos_os_meses";
+                XLSX.writeFile(
+                  wb,
+                  `monitoramento_usinas_${safeMonthSuffix}_${new Date().toISOString().split("T")[0]}.xlsx`
+                );
               };
 
               const toggleClass = (uc: string, current: string) => {
@@ -16367,6 +16283,7 @@ export default function App() {
                              }
                              localStorage.setItem("PPP_UCS_MONTHLY_OVERRIDE", JSON.stringify(overrides));
                              localStorage.setItem("USINA_UCS_OVERRIDE", JSON.stringify([...UCS_USINA]));
+                             invalidatePppMonthlyOverridesCache();
                            }
                          }
                        } catch (e) {}
@@ -16393,13 +16310,24 @@ export default function App() {
                  );
               };
 
-              const renderTable = (dataArray: any[], title: string, colorLine: string) => {
+              const USINAS_GERADORAS_SALDO_UCS = ["37658705181", "119001505130"] as const;
+              const isUsinaGeradoraSaldoUc = (uc: string | number) => {
+                const digits = String(uc || "").replace(/\D/g, "");
+                return USINAS_GERADORAS_SALDO_UCS.some((target) => target === digits);
+              };
+
+              const renderTable = (dataArray: any[], title: string, colorLine: string, showConsumoColumn = false) => {
+                const subTotalConsumoKwh = dataArray.reduce((acc, i) => acc + (i.totalConsumoKwh || 0), 0);
                 const subTotalConsumoMedio = dataArray.reduce((acc, i) => acc + (i.consumoMedio12m || 0), 0);
                 const subTotalOucKwh = dataArray.reduce((acc, i) => acc + (i.totalInjetadaOuc || 0), 0);
                 const subTotalOucVal = dataArray.reduce((acc, i) => acc + (i.totalValorOuc || 0), 0);
                 const subTotalMucKwh = dataArray.reduce((acc, i) => acc + (i.totalInjetadaMuc || 0), 0);
                 const subTotalMucVal = dataArray.reduce((acc, i) => acc + (i.totalValorMuc || 0), 0);
-                const subTotalSaldoGD = dataArray.reduce((acc, i) => acc + (i.saldoAcumuladoGD || 0), 0);
+                const subTotalSaldoGD = dataArray.reduce(
+                  (acc, i) => acc + (isUsinaGeradoraSaldoUc(i.uc) ? 0 : (i.saldoAcumuladoGD || 0)),
+                  0
+                );
+                const kwhSuffix = showConsumoColumn ? "" : " kWh";
 
                 return (
                   <div className="bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-sm relative">
@@ -16416,6 +16344,9 @@ export default function App() {
                                    <th className="px-6 py-4 text-left text-xs font-bold text-slate-500 uppercase tracking-wider">LOCIN</th>
                                    <th className="px-6 py-4 text-left text-xs font-bold text-slate-500 uppercase tracking-wider">Gerência/Cidade</th>
                                    <th className="px-6 py-4 text-left text-xs font-bold text-slate-500 uppercase tracking-wider">Classificação</th>
+                                   {showConsumoColumn && (
+                                     <th className="px-6 py-4 text-right text-xs font-bold text-slate-500 uppercase tracking-wider">Consumo (kWh)</th>
+                                   )}
                                    <th className="px-6 py-4 text-right text-xs font-bold text-slate-500 uppercase tracking-wider">Consumo Médio</th>
                                    <th className="px-6 py-4 text-right text-xs font-bold text-slate-500 uppercase tracking-wider">Injetada oUC (kWh/R$)</th>
                                    <th className="px-6 py-4 text-right text-xs font-bold text-slate-500 uppercase tracking-wider">Injetada mUC (kWh/R$)</th>
@@ -16437,25 +16368,32 @@ export default function App() {
                                               {item.classification}
                                            </span>
                                        </td>
+                                       {showConsumoColumn && (
+                                         <td className="px-6 py-4 text-right">
+                                           <div className="text-sm font-bold text-indigo-600">
+                                             {Math.round(item.totalConsumoKwh || 0).toLocaleString("pt-BR")}
+                                           </div>
+                                         </td>
+                                       )}
                                        <td className="px-6 py-4 text-right">
                                           <div className="text-sm font-bold text-blue-600">
-                                            {Math.round(item.consumoMedio12m || 0).toLocaleString("pt-BR")} kWh
+                                            {Math.round(item.consumoMedio12m || 0).toLocaleString("pt-BR")}{kwhSuffix}
                                           </div>
                                           <div className="text-[10px] text-slate-400">
                                             {item.consumoMedioMonthsCount > 0 ? `(${item.consumoMedioMonthsCount} ${item.consumoMedioMonthsCount === 1 ? "mês" : "meses"})` : "sem faturas"}
                                           </div>
                                        </td>
                                        <td className="px-6 py-4 text-right">
-                                          <div className="text-sm font-bold text-emerald-600">{item.totalInjetadaOuc.toLocaleString("pt-BR")} kWh</div>
+                                          <div className="text-sm font-bold text-emerald-600">{item.totalInjetadaOuc.toLocaleString("pt-BR")}{kwhSuffix}</div>
                                           <div className="text-xs text-rose-600">{(item.totalValorOuc).toLocaleString("pt-BR", {style: "currency", currency: "BRL"})}</div>
                                        </td>
                                        <td className="px-6 py-4 text-right">
-                                          <div className="text-sm font-bold text-emerald-600">{item.totalInjetadaMuc.toLocaleString("pt-BR")} kWh</div>
+                                          <div className="text-sm font-bold text-emerald-600">{item.totalInjetadaMuc.toLocaleString("pt-BR")}{kwhSuffix}</div>
                                           <div className="text-xs text-rose-600">{(item.totalValorMuc).toLocaleString("pt-BR", {style: "currency", currency: "BRL"})}</div>
                                        </td>
                                        <td className="px-6 py-4 text-right">
                                           <div className="flex items-center justify-end gap-1.5">
-                                            <div className="text-sm font-bold text-slate-800">{(item.saldoAcumuladoGD || 0).toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 })} kWh</div>
+                                            <div className="text-sm font-bold text-slate-800">{(item.saldoAcumuladoGD || 0).toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}{kwhSuffix}</div>
                                             <button
                                               onClick={() => {
                                                 setEditingSaldoGDItem({
@@ -16484,7 +16422,7 @@ export default function App() {
                                 ))}
                                 {dataArray.length === 0 && (
                                     <tr>
-                                       <td colSpan={9} className="px-6 py-12 text-center text-slate-500 italic bg-white">
+                                       <td colSpan={showConsumoColumn ? 10 : 9} className="px-6 py-12 text-center text-slate-500 italic bg-white">
                                            Nenhum registro encontrado nesta categoria.
                                        </td>
                                     </tr>
@@ -16496,19 +16434,24 @@ export default function App() {
                                   <td colSpan={4} className="px-6 py-4 text-left text-xs uppercase tracking-wider text-slate-700">
                                     Total {title}
                                   </td>
+                                  {showConsumoColumn && (
+                                    <td className="px-6 py-4 text-right">
+                                      <div className="text-sm font-bold text-indigo-700">{Math.round(subTotalConsumoKwh).toLocaleString("pt-BR")}</div>
+                                    </td>
+                                  )}
                                   <td className="px-6 py-4 text-right">
-                                    <div className="text-sm font-bold text-blue-700">{Math.round(subTotalConsumoMedio).toLocaleString("pt-BR")} kWh</div>
+                                    <div className="text-sm font-bold text-blue-700">{Math.round(subTotalConsumoMedio).toLocaleString("pt-BR")}{kwhSuffix}</div>
                                   </td>
                                   <td className="px-6 py-4 text-right">
-                                    <div className="text-sm font-bold text-emerald-700">{subTotalOucKwh.toLocaleString("pt-BR")} kWh</div>
+                                    <div className="text-sm font-bold text-emerald-700">{subTotalOucKwh.toLocaleString("pt-BR")}{kwhSuffix}</div>
                                     <div className="text-xs text-rose-700">{subTotalOucVal.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</div>
                                   </td>
                                   <td className="px-6 py-4 text-right">
-                                    <div className="text-sm font-bold text-emerald-700">{subTotalMucKwh.toLocaleString("pt-BR")} kWh</div>
+                                    <div className="text-sm font-bold text-emerald-700">{subTotalMucKwh.toLocaleString("pt-BR")}{kwhSuffix}</div>
                                     <div className="text-xs text-rose-700">{subTotalMucVal.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}</div>
                                   </td>
                                   <td className="px-6 py-4 text-right">
-                                    <div className="text-sm font-bold text-slate-800">{subTotalSaldoGD.toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 })} kWh</div>
+                                    <div className="text-sm font-bold text-slate-800">{subTotalSaldoGD.toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}{kwhSuffix}</div>
                                   </td>
                                   <td></td>
                                 </tr>
@@ -16520,11 +16463,120 @@ export default function App() {
                 );
               };
 
+              const grandTotalConsumoKwh = filteredUsinasArray.reduce((acc, i) => acc + (i.totalConsumoKwh || 0), 0);
               const grandTotalMucKwh = filteredUsinasArray.reduce((acc, i) => acc + (i.totalInjetadaMuc || 0), 0);
               const grandTotalMucVal = filteredUsinasArray.reduce((acc, i) => acc + (i.totalValorMuc || 0), 0);
               const grandTotalOucKwh = filteredUsinasArray.reduce((acc, i) => acc + (i.totalInjetadaOuc || 0), 0);
               const grandTotalOucVal = filteredUsinasArray.reduce((acc, i) => acc + (i.totalValorOuc || 0), 0);
-              const grandTotalSaldoGD = filteredUsinasArray.reduce((acc, i) => acc + (i.saldoAcumuladoGD || 0), 0);
+              const grandTotalInjetadaKwh = grandTotalOucKwh + grandTotalMucKwh;
+              const grandTotalSaldoGD = filteredUsinasArray.reduce(
+                (acc, i) => acc + (isUsinaGeradoraSaldoUc(i.uc) ? 0 : (i.saldoAcumuladoGD || 0)),
+                0
+              );
+
+              const saldoUsinasDetails = USINAS_GERADORAS_SALDO_UCS.map((targetUc) => {
+                const targetDigits = targetUc.replace(/\D/g, "");
+                const ucBills = completedBills.filter((b) => {
+                  const raw = String(b.uc || "").trim();
+                  return raw === targetUc || raw.replace(/\D/g, "") === targetDigits;
+                });
+
+                if (ucBills.length > 0) {
+                  const sorted = [...ucBills].sort((a, b) => {
+                    const yearA = parseInt(String(a.anoLeitura || "0"), 10) || 0;
+                    const yearB = parseInt(String(b.anoLeitura || "0"), 10) || 0;
+                    if (yearA !== yearB) return yearB - yearA;
+                    return (
+                      getMonthNumber(formatMonth(b.mesReferencia)) -
+                      getMonthNumber(formatMonth(a.mesReferencia))
+                    );
+                  });
+
+                  const latestBill = sorted[0];
+                  const latestMonthName =
+                    formatMonth(latestBill.mesReferencia) ||
+                    String(latestBill.mesReferencia || "").trim();
+                  const latestYear = String(latestBill.anoLeitura || "").trim();
+                  const latestMonthLabel = `${latestMonthName} / ${latestYear}`;
+
+                  const latestMonthBills = sorted.filter(
+                    (b) =>
+                      String(b.anoLeitura || "").trim() === latestYear &&
+                      (formatMonth(b.mesReferencia) ||
+                        String(b.mesReferencia || "").trim()) === latestMonthName
+                  );
+
+                  let saldo = latestMonthBills.reduce(
+                    (sum, b) => sum + parseValue(b.saldoAcumuladoGD),
+                    0
+                  );
+
+                  const monthKey = `${targetUc}_${latestMonthLabel}`;
+                  const globalKey = `${targetUc}_all`;
+                  if (customUsinaSaldoGD[monthKey] !== undefined) {
+                    saldo = customUsinaSaldoGD[monthKey];
+                  } else if (saldo === 0 && customUsinaSaldoGD[globalKey] !== undefined) {
+                    saldo = customUsinaSaldoGD[globalKey];
+                  }
+
+                  return { uc: targetUc, saldo, latestMonthLabel };
+                }
+
+                const customKeys = Object.keys(customUsinaSaldoGD).filter((k) =>
+                  k.startsWith(`${targetUc}_`)
+                );
+                if (customKeys.length > 0) {
+                  const lastKey = customKeys[customKeys.length - 1];
+                  const suffix = lastKey.slice(`${targetUc}_`.length);
+                  return {
+                    uc: targetUc,
+                    saldo: customUsinaSaldoGD[lastKey] || 0,
+                    latestMonthLabel: suffix === "all" ? "Manual" : suffix,
+                  };
+                }
+
+                return { uc: targetUc, saldo: 0, latestMonthLabel: "Sem fatura" };
+              });
+
+              const saldoUsinasTotal = saldoUsinasDetails.reduce(
+                (sum, item) => sum + item.saldo,
+                0
+              );
+              const saldoUsinasSublabel = saldoUsinasDetails
+                .map(
+                  (d) =>
+                    `UC ${d.uc}: ${d.saldo.toLocaleString("pt-BR", {
+                      maximumFractionDigits: 2,
+                    })} kWh (${d.latestMonthLabel})`
+                )
+                .join(" | ");
+
+              const usinasSummaryBarData = [
+                {
+                  name: "Consumo Total",
+                  valor: Math.round(grandTotalConsumoKwh * 100) / 100,
+                  color: "#2563eb",
+                  sublabel: "Consumo Faturado (kWh)",
+                },
+                {
+                  name: "Total Injetada (oUC + mUC)",
+                  valor: Math.round(grandTotalInjetadaKwh * 100) / 100,
+                  color: "#059669",
+                  sublabel: `oUC: ${grandTotalOucKwh.toLocaleString("pt-BR")} | mUC: ${grandTotalMucKwh.toLocaleString("pt-BR")} kWh`,
+                },
+                {
+                  name: "Saldo Acumulado",
+                  valor: Math.round(grandTotalSaldoGD * 100) / 100,
+                  color: "#d97706",
+                  sublabel: "Créditos GD Acumulados (kWh)",
+                },
+                {
+                  name: "Saldo Usinas",
+                  valor: Math.round(saldoUsinasTotal * 100) / 100,
+                  color: "#7c3aed",
+                  sublabel: saldoUsinasSublabel,
+                },
+              ];
 
               return (
                   <>
@@ -16538,6 +16590,25 @@ export default function App() {
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-4 items-center">
+                        <div className="relative flex items-center bg-white px-4 py-2 rounded-xl border border-sanesul-primary/10 shadow-sm min-w-[230px]">
+                          <Search size={16} className="text-sanesul-primary mr-2.5 shrink-0" />
+                          <input
+                            type="text"
+                            value={usinaUcSearch}
+                            onChange={(e) => setUsinaUcSearch(e.target.value)}
+                            placeholder="Consultar por UC ou LOCIN..."
+                            className="bg-transparent text-xs font-bold text-sanesul-primary placeholder:text-slate-400 placeholder:font-semibold outline-none w-full"
+                          />
+                          {usinaUcSearch && (
+                            <button
+                              onClick={() => setUsinaUcSearch("")}
+                              className="ml-2 text-slate-400 hover:text-sanesul-primary transition-colors"
+                              title="Limpar busca"
+                            >
+                              <X size={14} />
+                            </button>
+                          )}
+                        </div>
                         <div className="flex items-center gap-3 bg-white px-4 py-2 rounded-xl border border-sanesul-primary/10 shadow-sm">
                           <MapPin size={16} className="text-sanesul-primary" />
                           <select
@@ -16594,47 +16665,131 @@ export default function App() {
                             Definir UCs PPP ({selectedUsinaMonth})
                           </button>
                         )}
-                        <button
-                          onClick={handleExportUsinas}
-                          className="flex items-center gap-2 bg-sanesul-primary text-white px-5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-sanesul-primary/90 transition-colors shadow-sm"
-                        >
-                          <Download size={16} />
-                          Exportar Excel
-                        </button>
+                        <div className="relative">
+                          <button
+                            onClick={() => setIsUsinaExportMenuOpen((prev) => !prev)}
+                            className="flex items-center gap-2 bg-sanesul-primary text-white px-5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-sanesul-primary/90 transition-colors shadow-sm"
+                          >
+                            <Download size={16} />
+                            Exportar Excel
+                            <ChevronDown size={14} className={`transition-transform ${isUsinaExportMenuOpen ? "rotate-180" : ""}`} />
+                          </button>
+
+                          {isUsinaExportMenuOpen && (
+                            <>
+                              <div
+                                className="fixed inset-0 z-40"
+                                onClick={() => setIsUsinaExportMenuOpen(false)}
+                              />
+                              <div className="absolute right-0 mt-2 w-72 bg-white rounded-2xl shadow-xl border border-slate-200 py-2 z-50">
+                                {selectedUsinaMonth !== "all" ? (
+                                  <>
+                                    <button
+                                      onClick={() => handleExportUsinas("selected")}
+                                      className="w-full px-4 py-2.5 text-left hover:bg-slate-50 transition-colors flex items-start gap-3"
+                                    >
+                                      <Calendar size={16} className="text-sanesul-primary mt-0.5 shrink-0" />
+                                      <div>
+                                        <div className="text-xs font-bold text-slate-800">
+                                          Mês Selecionado
+                                        </div>
+                                        <div className="text-[11px] text-slate-500">
+                                          Exportar apenas {selectedUsinaMonth}
+                                        </div>
+                                      </div>
+                                    </button>
+                                    <div className="my-1 border-t border-slate-100" />
+                                    <button
+                                      onClick={() => handleExportUsinas("all")}
+                                      className="w-full px-4 py-2.5 text-left hover:bg-slate-50 transition-colors flex items-start gap-3"
+                                    >
+                                      <FileSpreadsheet size={16} className="text-emerald-600 mt-0.5 shrink-0" />
+                                      <div>
+                                        <div className="text-xs font-bold text-slate-800">
+                                          Todos os Meses
+                                        </div>
+                                        <div className="text-[11px] text-slate-500">
+                                          Exportar histórico completo de todos os meses
+                                        </div>
+                                      </div>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      onClick={() => handleExportUsinas("all")}
+                                      className="w-full px-4 py-2.5 text-left hover:bg-slate-50 transition-colors flex items-start gap-3"
+                                    >
+                                      <FileSpreadsheet size={16} className="text-emerald-600 mt-0.5 shrink-0" />
+                                      <div>
+                                        <div className="text-xs font-bold text-slate-800">
+                                          Todos os Meses
+                                        </div>
+                                        <div className="text-[11px] text-slate-500">
+                                          Exportar histórico completo de todos os meses
+                                        </div>
+                                      </div>
+                                    </button>
+                                    {availableMonths.length > 0 && (
+                                      <>
+                                        <div className="my-1 border-t border-slate-100" />
+                                        <div className="px-4 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                          Ou exportar mês específico
+                                        </div>
+                                        <div className="max-h-48 overflow-y-auto">
+                                          {availableMonths.map((month) => (
+                                            <button
+                                              key={month}
+                                              onClick={() => handleExportUsinas("selected", month)}
+                                              className="w-full px-4 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 hover:text-sanesul-primary transition-colors flex items-center gap-2"
+                                            >
+                                              <Calendar size={13} className="text-slate-400 shrink-0" />
+                                              <span>{month}</span>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
 
                     {/* Cards de Resumo e Soma de Energia Ativa Injetada e Saldo GD */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-6 mb-8">
-                      <div className="bg-white p-6 rounded-2xl border border-emerald-100 shadow-sm">
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-5 mb-8">
+                      <div className="bg-white p-5 rounded-2xl border border-emerald-100 shadow-sm">
                         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block mb-1">
                           Energia Atv Injetada GDI mUC
                         </span>
-                        <div className="text-2xl font-bold text-emerald-600">
+                        <div className="text-2xl font-bold text-emerald-600 tabular-nums">
                           {grandTotalMucKwh.toLocaleString("pt-BR")} kWh
                         </div>
-                        <span className="text-xs font-semibold text-rose-600 block mt-1">
+                        <span className="text-xs font-semibold text-rose-600 block mt-1 tabular-nums">
                           {grandTotalMucVal.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
                         </span>
                       </div>
 
-                      <div className="bg-white p-6 rounded-2xl border border-emerald-100 shadow-sm">
+                      <div className="bg-white p-5 rounded-2xl border border-emerald-100 shadow-sm">
                         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block mb-1">
                           Energia Atv Injetada GDI oUC
                         </span>
-                        <div className="text-2xl font-bold text-emerald-600">
+                        <div className="text-2xl font-bold text-emerald-600 tabular-nums">
                           {grandTotalOucKwh.toLocaleString("pt-BR")} kWh
                         </div>
-                        <span className="text-xs font-semibold text-rose-600 block mt-1">
+                        <span className="text-xs font-semibold text-rose-600 block mt-1 tabular-nums">
                           {grandTotalOucVal.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
                         </span>
                       </div>
 
-                      <div className="bg-white p-6 rounded-2xl border border-blue-100 shadow-sm">
+                      <div className="bg-white p-5 rounded-2xl border border-blue-100 shadow-sm">
                         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block mb-1">
                           Total Solar Injetado (mUC + oUC)
                         </span>
-                        <div className="text-2xl font-bold text-sanesul-primary">
+                        <div className="text-2xl font-bold text-sanesul-primary tabular-nums">
                           {(grandTotalMucKwh + grandTotalOucKwh).toLocaleString("pt-BR")} kWh
                         </div>
                         <span className="text-xs font-semibold text-slate-500 block mt-1">
@@ -16642,11 +16797,11 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="bg-white p-6 rounded-2xl border border-rose-100 shadow-sm">
+                      <div className="bg-white p-5 rounded-2xl border border-rose-100 shadow-sm">
                         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block mb-1">
                           Economia Compensada Total
                         </span>
-                        <div className="text-2xl font-bold text-rose-600">
+                        <div className="text-2xl font-bold text-rose-600 tabular-nums">
                           {(grandTotalMucVal + grandTotalOucVal).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
                         </div>
                         <span className="text-xs font-semibold text-slate-500 block mt-1">
@@ -16654,22 +16809,160 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="bg-white p-6 rounded-2xl border border-amber-100 shadow-sm">
+                      <div className="bg-white p-5 rounded-2xl border border-amber-100 shadow-sm">
                         <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block mb-1">
                           Saldo Acumulado GD Total
                         </span>
-                        <div className="text-2xl font-bold text-amber-600">
+                        <div className="text-2xl font-bold text-amber-600 tabular-nums">
                           {grandTotalSaldoGD.toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 })} kWh
                         </div>
                         <span className="text-xs font-semibold text-slate-500 block mt-1">
                           Créditos GD Acumulados
                         </span>
                       </div>
+
+                      <div className="bg-white p-5 rounded-2xl border border-violet-200 shadow-sm">
+                        <span className="text-xs font-bold uppercase tracking-wider text-slate-500 block mb-1">
+                          Saldo Usinas
+                        </span>
+                        <div className="text-2xl font-bold text-violet-700 tabular-nums">
+                          {saldoUsinasTotal.toLocaleString("pt-BR", { minimumFractionDigits: 0, maximumFractionDigits: 2 })} kWh
+                        </div>
+                        <div className="mt-1.5 space-y-0.5 text-[10px] font-semibold text-slate-500 tabular-nums">
+                          {saldoUsinasDetails.map((d) => (
+                            <div key={d.uc} className="truncate" title={`UC ${d.uc}: ${d.saldo.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} kWh (${d.latestMonthLabel})`}>
+                              UC {d.uc}:{" "}
+                              <span className="text-slate-700">
+                                {d.saldo.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} kWh
+                              </span>{" "}
+                              <span className="text-slate-400">({d.latestMonthLabel})</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Novo Card com Gráfico em Barras: Consumo Total, Total Injetada (oUC + mUC), Saldo Acumulado e Saldo Usinas */}
+                    <div className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm mb-8">
+                      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-100">
+                        <div>
+                          <div className="flex items-center gap-2.5">
+                            <div className="p-2 rounded-xl bg-sanesul-primary/10 text-sanesul-primary">
+                              <BarChart3 size={20} />
+                            </div>
+                            <h3 className="text-lg font-bold text-slate-800 uppercase tracking-wider">
+                              Balanço Energético GD
+                            </h3>
+                          </div>
+                          <p className="text-xs text-slate-500 mt-1">
+                            Comparativo consolidado em kWh para os filtros selecionados ({selectedUsinaMonth === "all" ? "Todos os Meses" : selectedUsinaMonth}
+                            {selectedUsinaCity !== "all" ? ` • ${selectedUsinaCity}` : ""}
+                            {usinaUcSearch.trim() ? ` • Busca: "${usinaUcSearch.trim()}"` : ""})
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
+                          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-blue-50 text-blue-700 border border-blue-100">
+                            <span className="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
+                            <span>Consumo Total: <strong>{grandTotalConsumoKwh.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} kWh</strong></span>
+                          </div>
+                          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-100">
+                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-600"></span>
+                            <span>Total Injetada (oUC+mUC): <strong>{grandTotalInjetadaKwh.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} kWh</strong></span>
+                          </div>
+                          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-50 text-amber-700 border border-amber-100">
+                            <span className="w-2.5 h-2.5 rounded-full bg-amber-600"></span>
+                            <span>Saldo Acumulado: <strong>{grandTotalSaldoGD.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} kWh</strong></span>
+                          </div>
+                          <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-violet-50 text-violet-700 border border-violet-100">
+                            <span className="w-2.5 h-2.5 rounded-full bg-violet-600"></span>
+                            <span>Saldo Usinas: <strong>{saldoUsinasTotal.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} kWh</strong></span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="h-[340px] w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={usinasSummaryBarData}
+                            margin={{ top: 28, right: 32, left: 20, bottom: 16 }}
+                            barSize={76}
+                          >
+                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                            <XAxis
+                              dataKey="name"
+                              axisLine={false}
+                              tickLine={false}
+                              tick={{ fill: "#334155", fontSize: 13, fontWeight: 700 }}
+                            />
+                            <YAxis
+                              axisLine={false}
+                              tickLine={false}
+                              tick={{ fill: "#64748b", fontSize: 11 }}
+                              tickFormatter={(value: number) =>
+                                value >= 1000000
+                                  ? `${(value / 1000000).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}M`
+                                  : value >= 1000
+                                    ? `${(value / 1000).toLocaleString("pt-BR", { maximumFractionDigits: 0 })}k`
+                                    : value.toLocaleString("pt-BR")
+                              }
+                            />
+                            <Tooltip
+                              cursor={{ fill: "#f8fafc" }}
+                              content={({ active, payload }) => {
+                                if (!active || !payload || !payload.length) return null;
+                                const data = payload[0].payload;
+                                return (
+                                  <div className="bg-slate-900 text-white px-4 py-3 rounded-xl shadow-xl border border-slate-700 text-xs">
+                                    <div className="font-bold text-sm mb-1 flex items-center gap-2">
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full inline-block"
+                                        style={{ backgroundColor: data.color }}
+                                      />
+                                      {data.name}
+                                    </div>
+                                    <div className="text-base font-extrabold text-white">
+                                      {Number(data.valor || 0).toLocaleString("pt-BR", {
+                                        minimumFractionDigits: 0,
+                                        maximumFractionDigits: 2,
+                                      })}{" "}
+                                      kWh
+                                    </div>
+                                    {data.sublabel && (
+                                      <div className="text-[11px] text-slate-300 mt-1">
+                                        {data.sublabel}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              }}
+                            />
+                            <Bar dataKey="valor" radius={[12, 12, 0, 0]}>
+                              {usinasSummaryBarData.map((entry, index) => (
+                                <Cell key={`cell-${index}`} fill={entry.color} />
+                              ))}
+                              <LabelList
+                                dataKey="valor"
+                                position="top"
+                                formatter={(val: number) =>
+                                  `${Number(val || 0).toLocaleString("pt-BR", {
+                                    maximumFractionDigits: 0,
+                                  })} kWh`
+                                }
+                                style={{
+                                  fill: "#1e293b",
+                                  fontSize: 12,
+                                  fontWeight: 700,
+                                }}
+                              />
+                            </Bar>
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
                     </div>
 
                     <div className="space-y-8">
-                       {renderTable(pppArray, "Parceria Público-Privada (PPP Fotovoltaica)", "bg-emerald-500")}
-                       {renderTable(sanesulArray, "Usinas Sanesul & Outros", "bg-blue-500")}
+                       {renderTable(pppArray, "Parceria Público-Privada (PPP Fotovoltaica)", "bg-emerald-500", true)}
+                       {renderTable(sanesulArray, "Usinas Sanesul & Outros", "bg-blue-500", false)}
                     </div>
                   </>
               );
@@ -16802,13 +17095,20 @@ export default function App() {
                     </>
                   )}
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2 items-center">
                   <button
-                    onClick={exportToCSV}
-                    className="flex items-center gap-2 px-6 py-3 bg-white border border-sanesul-primary/10 text-sanesul-primary rounded-xl text-xs font-bold uppercase tracking-widest hover:bg-sanesul-primary/5 transition-all"
+                    onClick={() => exportToCSV(selectedRelatorioMonth === "all")}
+                    className="flex items-center gap-2 px-5 py-3 bg-white border border-sanesul-primary/10 text-sanesul-primary rounded-xl text-xs font-bold uppercase tracking-widest hover:bg-sanesul-primary/5 transition-all"
                   >
                     <Download size={16} />
-                    Exportar CSV
+                    {selectedRelatorioMonth === "all" ? "Exportar Todos os Meses (CSV)" : `Exportar CSV (${selectedRelatorioMonth})`}
+                  </button>
+                  <button
+                    onClick={() => exportToExcel(selectedRelatorioMonth === "all")}
+                    className="flex items-center gap-2 px-5 py-3 bg-emerald-600 text-white rounded-xl text-xs font-bold uppercase tracking-widest hover:bg-emerald-700 transition-all shadow-md shadow-emerald-600/20"
+                  >
+                    <FileSpreadsheet size={16} />
+                    {selectedRelatorioMonth === "all" ? "Exportar Todos os Meses (Excel)" : `Exportar Excel (${selectedRelatorioMonth})`}
                   </button>
                   <button
                     id="btn-gerar-relatorio"
@@ -16822,6 +17122,14 @@ export default function App() {
                   >
                     <BarChart3 size={16} />
                     Gerar Relatório
+                  </button>
+                  <button
+                    onClick={handleDownloadStandardReportPDF}
+                    disabled={isGeneratingPDF}
+                    className="flex items-center gap-2 px-6 py-3 bg-indigo-600 text-white rounded-xl text-xs font-bold uppercase tracking-widest hover:bg-indigo-700 transition-all shadow-lg shadow-indigo-600/20 disabled:opacity-50"
+                  >
+                    {isGeneratingPDF ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
+                    Baixar Relatório PDF
                   </button>
                 </div>
               </div>
@@ -17326,6 +17634,18 @@ export default function App() {
               </div>
             </div>
           </div>
+        ) : activeTab === "dotacao" ? (
+          <DotacaoTab
+            bills={completedBills}
+            getGerencia={getGerencia}
+            getCidade={getCidade}
+            formatMonth={formatMonth}
+            getMonthNumber={getMonthNumber}
+            parseValue={parseValue}
+            freeMarketUcs={UCS_LIVRE_MERCADO_LIVRE}
+            onGoToFaturas={() => setActiveTab("faturas")}
+            showAlert={showAlert}
+          />
         ) : null}
       </main>
         </div>
@@ -18206,20 +18526,20 @@ export default function App() {
                 onClick={() => {
                   const validUCs = pppMonthInput.split(/[\n,;\s\t]+/).map(s => s.trim()).filter(s => /^\d+$/.test(s));
                   try {
-                    let overrides = {};
+                    let overrides: Record<string, string[]> = {};
                     const overridesStr = localStorage.getItem("PPP_UCS_MONTHLY_OVERRIDE");
                     if (overridesStr) {
                       overrides = JSON.parse(overridesStr);
                     }
                     overrides[selectedUsinaMonth] = validUCs;
                     localStorage.setItem("PPP_UCS_MONTHLY_OVERRIDE", JSON.stringify(overrides));
+                    invalidatePppMonthlyOverridesCache();
                     setUcsTrigger(t => t + 1);
-                    setFetchTrigger(t => t + 1);
                     setIsPppMonthModalOpen(false);
                     
                     showConfirm("Sucesso", `Foram salvas ${validUCs.length} UCs como PPP para o mês de ${selectedUsinaMonth}.`, () => {});
                   } catch (e) {
-                    alert("Erro ao salvar lista de UCs PPP.");
+                    showAlert("Erro", "Erro ao salvar lista de UCs PPP.");
                   }
                 }}
                 className="px-6 py-2.5 bg-sanesul-primary hover:bg-sanesul-secondary text-white rounded-xl text-xs font-bold uppercase tracking-wider transition-all shadow-lg shadow-sanesul-primary/20 flex items-center gap-2"
@@ -19306,6 +19626,7 @@ export default function App() {
                     billToSave.gerencia = mapping.gerencia;
                     billToSave.locin = mapping.locin;
                     if (!billToSave.cidade) billToSave.cidade = mapping.cidade;
+                    if (!billToSave.endereco && mapping.endereco) billToSave.endereco = mapping.endereco;
                   }
 
                   const isExisting = bills.some((b) => b.id === billToSave.id);
@@ -19314,62 +19635,14 @@ export default function App() {
                     try {
                       const { data: userData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
                       const userId = userData?.user?.id || null;
-                      const dbData = mapBillDataToDb(billToSave, userId);
+                      const dbData = cleanBillForCloudDb(mapBillDataToDb(billToSave, userId));
                       if (isExisting) {
-                        let { error } = await supabase
+                        const { error } = await supabase
                           .from("bills")
                           .update(dbData)
                           .eq("id", billToSave.id);
-                        if (
-                          error &&
-                          (error.message.includes("data_vencimento") ||
-                            error.message.includes("mercado") ||
-                            error.message.includes("gerencia") ||
-                            error.message.includes("locins") ||
-                            error.message.includes("consumo_kwh_grupo_b") ||
-                            error.message.includes("valor_consumo_kwh_grupo_b") ||
-                            error.message.includes("saldo_acumulado_gd") ||
-                            error.message.includes("consumo_kwh_intermediaria") ||
-                            error.message.includes("endereco") ||
-                            error.details?.includes("data_vencimento") ||
-                            error.details?.includes("mercado") ||
-                            error.details?.includes("gerencia") ||
-                            error.details?.includes("locins") ||
-                            error.details?.includes("consumo_kwh_grupo_b") ||
-                            error.details?.includes("valor_consumo_kwh_grupo_b") ||
-                            error.details?.includes("saldo_acumulado_gd") ||
-                            error.details?.includes("consumo_kwh_intermediaria") ||
-                            error.details?.includes("endereco") ||
-                            error.code === "PGRST204")
-                        ) {
-                          console.warn(
-                            "Colunas novas não suportadas pelo schema antigo. Atualizando sem elas...",
-                          );
-                          const {
-                            data_vencimento,
-                            mercado,
-                            gerencia,
-                            locins,
-                            consumo_kwh_grupo_b,
-                            valor_consumo_kwh_grupo_b,
-                            saldo_acumulado_gd,
-                            consumo_kwh_intermediaria,
-                            endereco,
-                            ...fallbackData
-                          } = dbData;
-                          if (consumo_kwh_grupo_b) fallbackData.consumo_kwh_ponta = consumo_kwh_grupo_b;
-                          if (valor_consumo_kwh_grupo_b) fallbackData.valor_consumo_kwh_ponta = valor_consumo_kwh_grupo_b;
-                          const fallbackRes = await supabase
-                            .from("bills")
-                            .update(fallbackData)
-                            .eq("id", billToSave.id);
-                          error = fallbackRes.error;
-                        }
                         if (error) {
-                          console.error(
-                            "[Firebase] Erro ao atualizar fatura:",
-                            error,
-                          );
+                          console.error("[Firebase] Erro ao atualizar fatura:", error);
                         }
                         setBills((prev) =>
                           prev.map((b) =>
@@ -19377,63 +19650,13 @@ export default function App() {
                           ),
                         );
                       } else {
-                        let { data, error } = await supabase
+                        const { data, error } = await supabase
                           .from("bills")
                           .insert(dbData)
                           .select()
                           .single();
-                        if (
-                          error &&
-                          (error.message.includes("data_vencimento") ||
-                            error.message.includes("mercado") ||
-                            error.message.includes("gerencia") ||
-                            error.message.includes("locins") ||
-                            error.message.includes("consumo_kwh_grupo_b") ||
-                            error.message.includes("valor_consumo_kwh_grupo_b") ||
-                            error.message.includes("saldo_acumulado_gd") ||
-                            error.message.includes("consumo_kwh_intermediaria") ||
-                            error.message.includes("endereco") ||
-                            error.details?.includes("data_vencimento") ||
-                            error.details?.includes("mercado") ||
-                            error.details?.includes("gerencia") ||
-                            error.details?.includes("locins") ||
-                            error.details?.includes("consumo_kwh_grupo_b") ||
-                            error.details?.includes("valor_consumo_kwh_grupo_b") ||
-                            error.details?.includes("saldo_acumulado_gd") ||
-                            error.details?.includes("consumo_kwh_intermediaria") ||
-                            error.details?.includes("endereco") ||
-                            error.code === "PGRST204")
-                        ) {
-                          console.warn(
-                            "Colunas novas não suportadas pelo schema antigo. Inserindo sem elas...",
-                          );
-                          const {
-                            data_vencimento,
-                            mercado,
-                            gerencia,
-                            locins,
-                            consumo_kwh_grupo_b,
-                            valor_consumo_kwh_grupo_b,
-                            saldo_acumulado_gd,
-                            consumo_kwh_intermediaria,
-                            endereco,
-                            ...fallbackData
-                          } = dbData;
-                          if (consumo_kwh_grupo_b) fallbackData.consumo_kwh_ponta = consumo_kwh_grupo_b;
-                          if (valor_consumo_kwh_grupo_b) fallbackData.valor_consumo_kwh_ponta = valor_consumo_kwh_grupo_b;
-                          const fallbackRes = await supabase
-                            .from("bills")
-                            .insert(fallbackData)
-                            .select()
-                            .single();
-                          error = fallbackRes.error;
-                          data = fallbackRes.data;
-                        }
                         if (error) {
-                          console.error(
-                            "[Firebase] Erro ao inserir fatura:",
-                            error,
-                          );
+                          console.error("[Firebase] Erro ao inserir fatura:", error);
                         }
                         const mapped = data ? mapDbToBillData(data) : billToSave;
                         const newBill = {
